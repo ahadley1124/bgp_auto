@@ -1,0 +1,354 @@
+{
+ "devices": [
+  {
+   "id": 1,
+   "name": "vultr-transit",
+   "role": {
+    "slug": "transit-router"
+   },
+   "site": {
+    "slug": "vultr-chi"
+   },
+   "status": {
+    "value": "active"
+   },
+   "primary_ip4": {
+    "address": "203.0.113.10/32"
+   },
+   "custom_fields": {
+    "loopback_ip": "10.255.255.1/32",
+    "loopback_ip6": "fd17:290::1/128",
+    "short_name": "vultr",
+    "hub": null,
+    "bgp_primary": true,
+    "mesh_ip": "100.96.0.11/32"
+   }
+  },
+  {
+   "id": 2,
+   "name": "nl-transit",
+   "role": {
+    "slug": "transit-router"
+   },
+   "site": {
+    "slug": "nl-1"
+   },
+   "status": {
+    "value": "active"
+   },
+   "primary_ip4": {
+    "address": "198.51.100.20/32"
+   },
+   "custom_fields": {
+    "loopback_ip": "10.255.255.2/32",
+    "loopback_ip6": "fd17:290::2/128",
+    "short_name": "nl",
+    "hub": null,
+    "bgp_primary": false,
+    "mesh_ip": "100.96.0.12/32"
+   }
+  },
+  {
+   "id": 3,
+   "name": "vultr-ix1",
+   "role": {
+    "slug": "ix-router"
+   },
+   "site": {
+    "slug": "vultr-chi"
+   },
+   "status": {
+    "value": "active"
+   },
+   "primary_ip4": {
+    "address": "203.0.113.30/32"
+   },
+   "custom_fields": {
+    "loopback_ip": "10.255.255.3/32",
+    "loopback_ip6": "fd17:290::3/128",
+    "short_name": "vix1",
+    "hub": "vultr-transit",
+    "bgp_primary": false,
+    "mesh_ip": null
+   }
+  },
+  {
+   "id": 4,
+   "name": "nl-ix1",
+   "role": {
+    "slug": "ix-router"
+   },
+   "site": {
+    "slug": "nl-1"
+   },
+   "status": {
+    "value": "active"
+   },
+   "primary_ip4": {
+    "address": "198.51.100.40/32"
+   },
+   "custom_fields": {
+    "loopback_ip": "10.255.255.4/32",
+    "loopback_ip6": "fd17:290::4/128",
+    "short_name": "nix1",
+    "hub": "nl-transit",
+    "bgp_primary": false,
+    "mesh_ip": null
+   }
+  }
+ ],
+ "sessions": [
+  {
+   "id": 1,
+   "name": "vultr-v4",
+   "device": {
+    "name": "vultr-transit"
+   },
+   "local_address": {
+    "address": "203.0.113.10/32"
+   },
+   "remote_address": {
+    "address": "169.254.169.254/32"
+   },
+   "local_as": {
+    "asn": 17290
+   },
+   "remote_as": {
+    "asn": 64515
+   },
+   "status": {
+    "value": "active"
+   },
+   "custom_fields": {
+    "session_class": "transit",
+    "bgp_password": "labVultr1",
+    "multihop_ttl": 2,
+    "allow_private_as": true,
+    "neighbor_interface": "enp1s0"
+   }
+  },
+  {
+   "id": 2,
+   "name": "vultr-v6",
+   "device": {
+    "name": "vultr-transit"
+   },
+   "local_address": {
+    "address": "2001:db8:10::10/128"
+   },
+   "remote_address": {
+    "address": "2001:19f0:ffff::1/128"
+   },
+   "local_as": {
+    "asn": 17290
+   },
+   "remote_as": {
+    "asn": 64515
+   },
+   "status": {
+    "value": "active"
+   },
+   "custom_fields": {
+    "session_class": "transit",
+    "bgp_password": "labVultr1",
+    "multihop_ttl": 2,
+    "allow_private_as": true,
+    "neighbor_interface": "enp1s0"
+   }
+  },
+  {
+   "id": 3,
+   "name": "nl-v4",
+   "device": {
+    "name": "nl-transit"
+   },
+   "local_address": {
+    "address": "192.0.2.2/32"
+   },
+   "remote_address": {
+    "address": "192.0.2.1/32"
+   },
+   "local_as": {
+    "asn": 17290
+   },
+   "remote_as": {
+    "asn": 205941
+   },
+   "status": {
+    "value": "active"
+   },
+   "custom_fields": {
+    "session_class": "transit",
+    "bgp_password": "labNl1",
+    "export_prepend": 3
+   }
+  },
+  {
+   "id": 4,
+   "name": "nl-v6",
+   "device": {
+    "name": "nl-transit"
+   },
+   "local_address": {
+    "address": "2001:db8:100::2/128"
+   },
+   "remote_address": {
+    "address": "2001:db8:100::1/128"
+   },
+   "local_as": {
+    "asn": 17290
+   },
+   "remote_as": {
+    "asn": 205941
+   },
+   "status": {
+    "value": "active"
+   },
+   "custom_fields": {
+    "session_class": "transit",
+    "bgp_password": "labNl1",
+    "export_prepend": 3
+   }
+  },
+  {
+   "id": 5,
+   "name": "ix1-rs-v4",
+   "device": {
+    "name": "vultr-ix1"
+   },
+   "local_address": {
+    "address": "192.0.2.138/32"
+   },
+   "remote_address": {
+    "address": "192.0.2.129/32"
+   },
+   "local_as": {
+    "asn": 17290
+   },
+   "remote_as": {
+    "asn": 55010
+   },
+   "status": {
+    "value": "active"
+   },
+   "custom_fields": {
+    "session_class": "ix-rs",
+    "max_prefix": 50
+   }
+  },
+  {
+   "id": 6,
+   "name": "ix1-rs-v6",
+   "device": {
+    "name": "vultr-ix1"
+   },
+   "local_address": {
+    "address": "2001:db8:ffff::10/128"
+   },
+   "remote_address": {
+    "address": "2001:db8:ffff::1/128"
+   },
+   "local_as": {
+    "asn": 17290
+   },
+   "remote_as": {
+    "asn": 55010
+   },
+   "status": {
+    "value": "active"
+   },
+   "custom_fields": {
+    "session_class": "ix-rs"
+   }
+  },
+  {
+   "id": 7,
+   "name": "ix1-peer-v4",
+   "device": {
+    "name": "vultr-ix1"
+   },
+   "local_address": {
+    "address": "192.0.2.138/32"
+   },
+   "remote_address": {
+    "address": "192.0.2.177/32"
+   },
+   "local_as": {
+    "asn": 17290
+   },
+   "remote_as": {
+    "asn": 55020
+   },
+   "status": {
+    "value": "active"
+   },
+   "custom_fields": {
+    "session_class": "ix-bilateral",
+    "irr_as_set": "AS-LABPEER",
+    "max_prefix": 20
+   }
+  },
+  {
+   "id": 8,
+   "name": "nlix-rs-v4",
+   "device": {
+    "name": "nl-ix1"
+   },
+   "local_address": {
+    "address": "192.0.2.202/32"
+   },
+   "remote_address": {
+    "address": "192.0.2.193/32"
+   },
+   "local_as": {
+    "asn": 17290
+   },
+   "remote_as": {
+    "asn": 55030
+   },
+   "status": {
+    "value": "active"
+   },
+   "custom_fields": {
+    "session_class": "ix-rs"
+   }
+  }
+ ],
+ "prefix_lists": [
+  {
+   "id": 1,
+   "name": "OWN-V4"
+  },
+  {
+   "id": 2,
+   "name": "OWN-V6"
+  }
+ ],
+ "prefix_list_rules": [
+  {
+   "id": 1,
+   "index": 10,
+   "action": "permit",
+   "prefix_list": {
+    "id": 1,
+    "name": "OWN-V4"
+   },
+   "prefix_custom": "44.32.199.0/24",
+   "ge": null,
+   "le": null
+  },
+  {
+   "id": 2,
+   "index": 20,
+   "action": "permit",
+   "prefix_list": {
+    "id": 2,
+    "name": "OWN-V6"
+   },
+   "prefix_custom": "2602:fa86::/36",
+   "ge": null,
+   "le": 48
+  }
+ ],
+ "tagged_prefixes": []
+}
