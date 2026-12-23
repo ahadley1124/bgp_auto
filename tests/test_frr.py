@@ -178,6 +178,11 @@ class Render(unittest.TestCase):
         self.assertNotRegex(text, r"(?m)^\s*neighbor 192\.0\.2\.1 shutdown")
         self.assertIn("description rs1 neighbor 192.0.2.1 shutdown AS64496 (ix-rs, x exit)", text)
 
+    def test_device_name_cannot_add_config_lines(self):
+        n = node()
+        n["name"] = "x\nrouter bgp 666"
+        self.assertNotIn("\nrouter bgp 666", bf.frr_render(n, IRR)["config"])
+
     def test_extra_config_and_multihop_note(self):
         r = self.render("vultr-transit", opts={"extra_config": "ip route 192.0.2.128/25 Null0\n"})
         self.assertIn("! frr_extra_config\nip route 192.0.2.128/25 Null0\n", r["config"])
@@ -273,7 +278,8 @@ class Wiring(unittest.TestCase):
             v = dict({"netbox_model_irr_file": os.path.join(HERE, "fixtures", "irr.json"), "netbox_model_work_dir": tmp + "/work",
                       "validate_dir": tmp + "/validate", "bgp_connection": "local", "ansible_become": False, "bgp_mesh": False,
                       "bird_install": False, "bgp_manage_rpki": False, "bgp_limit": "vultr-ix1", "bgp_validate_only": True,
-                      "bird_staging_dir": tmp + "/staging"}, **ev)
+                      "bird_staging_dir": tmp + "/staging", "bird_conf_dir": tmp + "/etc-bird", "frr_conf_dir": tmp + "/etc-frr",
+                      "bgp_state_dir": tmp + "/state", "frr_install": False, "frr_manage_service": False}, **ev)
             p = subprocess.run(["ansible-playbook", "-i", "localhost,", os.path.join(ROOT, "playbooks", playbook), "-e", json.dumps(v)]
                                + (["--tags", "routing"] if playbook == "deploy.yml" else []), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True, env=env, cwd=ROOT)
             files = sorted(os.listdir(tmp + "/validate/vultr-ix1")) if os.path.isdir(tmp + "/validate/vultr-ix1") else []
@@ -305,6 +311,22 @@ class Wiring(unittest.TestCase):
         code, out, _ = self.run_playbook("deploy.yml", routing_daemon="quagga")
         self.assertNotEqual(code, 0)
         self.assertIn("must be bird or frr", out)
+
+    def test_refuses_next_to_the_other_daemon(self):
+        """NetBox says frr on a BIRD router (or the field was emptied on an FRR router): two daemons would fight."""
+        for comm, field in (("bird", "frr"), ("bgpd", None)):
+            tmp = tempfile.mkdtemp(prefix="frrother")
+            self.addCleanup(shutil.rmtree, tmp)
+            shutil.copy(shutil.which("sleep"), os.path.join(tmp, comm))
+            p = subprocess.Popen([os.path.join(tmp, comm), "300"])
+            try:
+                code, out, _ = self.run_playbook("deploy.yml", field=field, bgp_validate_only=False)
+            finally:
+                p.kill()
+                p.wait()
+            self.assertNotEqual(code, 0)
+            self.assertRegex(re.sub(r"\s+", " ", out), r"is running here \(pid [^)]*\b%d\b" % p.pid)
+            self.assertNotIn("Load this router's model", out)
 
     @unittest.skipUnless(shutil.which("vtysh"), "needs FRR")
     def test_validate_renders_both_kinds(self):

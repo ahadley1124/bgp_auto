@@ -9,4 +9,4 @@ if command -v bird >/dev/null 2>&1; then
 else
     echo "bird not installed: skipped the filter behaviour test"
 fi
-echo "FRR against live neighbors: sudo tests/frr/live_test.py (12 minutes, see docs/FRR.md)"
+echo "FRR against live neighbors: sudo tests/frr/live_test.py (16 minutes, see docs/FRR.md)"

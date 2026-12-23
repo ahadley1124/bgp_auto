@@ -12,3 +12,26 @@
       {{ inventory_hostname }}: routing_daemon is {{ bgp_daemon }}, but discovery found {{ routing_daemon_detected }} on the router.
       Nothing was changed. Correct routing_daemon (host variable or NetBox field) or the router.
   when: routing_daemon_detected | default('', true) | string | length > 0 and routing_daemon_detected | string | lower != bgp_daemon
+
+# Two daemons with one router id fight over the same sessions and tunnels, so neither role starts next to the other daemon.
+# Only this network namespace counts: a container on the same machine may run its own.
+- name: Look for the other routing daemon
+  ansible.builtin.shell:
+    cmd: |
+      for p in /proc/[0-9]*; do
+        if [ "$(cat $p/comm 2>/dev/null)" = "{{ 'bird' if bgp_daemon == 'frr' else 'bgpd' }}" ] &&
+           [ "$(readlink $p/ns/net)" = "$(readlink /proc/self/ns/net)" ]; then echo "${p#/proc/}"; fi
+      done
+      true
+  register: routing_daemon_other
+  changed_when: false
+  check_mode: false
+  when: not (bgp_validate_only | default(false) | bool)
+
+- name: The other routing daemon is running
+  ansible.builtin.fail:
+    msg: >-
+      {{ inventory_hostname }}: routing_daemon is {{ bgp_daemon }}, but {{ 'BIRD' if bgp_daemon == 'frr' else 'FRR (bgpd)' }} is running here
+      (pid {{ routing_daemon_other.stdout_lines | join(', ') }}). Nothing was changed. Correct routing_daemon, or stop and disable the other
+      daemon first; that drops every session.
+  when: routing_daemon_other.stdout | default('') | length > 0
