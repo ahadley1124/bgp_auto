@@ -101,6 +101,38 @@ class Planner(unittest.TestCase):
         g, keys = cleanup.check_plan(plan, s.done(), s.done())
         self.assertEqual(len(keys), 4)
 
+    def test_unexpected_cascade_stops_at_once(self):
+        """NetBox removed something nobody approved, through a link the API does not show."""
+        s = two_sites()
+        now = s.done()
+        rows, log, deleted = {"%s/%d" % (p, r["id"]): r for p, rs in s.data.items() for r in rs}, [], []
+
+        class Nb(object):
+            def get(self, path, **kw):
+                return {"results": log[::-1] if not kw.get("offset") else []}
+
+            def get_with_etag(self, key):
+                return rows[key], None
+
+            def request(self, method, key, body=None, etag=None):
+                if method == "PATCH":
+                    rows[key] = dict(rows[key], **body)
+                    return
+                deleted.append(key)
+                entry = {"action": {"value": "delete"}, "changed_object_type": "dcim.device", "object_repr": "col-1", "changed_object_id": 3}
+                log.append(dict(entry, id=len(log) + 2, changed_object_type="ipam.ipaddress", changed_object_id=6))
+                log.append(dict(entry, id=len(log) + 2))
+
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "run.jsonl")
+            g = graph.Graph(now)
+            job = cleanup.Deleter(Nb(), now, g, cleanup.order(g, {"dcim/devices/4", "dcim/interfaces/5", "ipam/ip-addresses/6"}), cleanup.Log(path), lambda m: None)
+            with self.assertRaisesRegex(Stop, "also removed dcim.device col-1, which was not approved"):
+                job.run()
+            self.assertEqual(deleted, ["ipam/ip-addresses/6"], "nothing more after the surprise")
+            from autopilot.restore import from_run
+            self.assertEqual(from_run(path), ["ipam/ip-addresses/6", "dcim/devices/3"], "restore --run brings both back")
+
     def test_removed_routers_leave_the_model_and_the_kept_one_stays_the_same(self):
         """What a deploy would contact comes from the model, so a router that is gone from NetBox is never contacted."""
         nb = fakes.FakeNetBox().start()

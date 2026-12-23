@@ -248,7 +248,8 @@ with its IP addresses. Then set the status to `staged`.
 | untagged VLAN, MAC address on the interface | used as they are |
 
 Without any SSH key the VM is not made. It is also refused when the name, VMID or an address is in use, the bridge is
-missing or down, or memory or disk would go below the reserve.
+missing or down, or memory or disk would go below the reserve. It looks for used addresses in NetBox and Proxmox only: a
+machine that is in neither is not noticed.
 
 If the VM is a BGP customer, add its session as well. It waits until the VM is up; max prefix and filters come from the
 session's record and class like for any other.
@@ -319,6 +320,8 @@ Two more need something real:
 sudo tests/autopilot/live_frr.py -v        # new session, approval, hand edit, removal on a real FRR in a namespace, 6 minutes
 tests/autopilot/live_netbox.py -v          # against an empty throwaway NetBox on 127.0.0.1; the file says what it needs
 ```
+
+Last run against NetBox 4.6.10 with netbox-routing 0.5.0, NetBox 4.7.8 with netbox-routing 1.0.0, and FRR 8.4.4.
 
 **Not tested:** a real Proxmox. The VM calls, the token's rights and the template script follow the documentation and were
 only run against stand-ins, so try them with one test VM first. Also not tested: the systemd units on a running system, a
