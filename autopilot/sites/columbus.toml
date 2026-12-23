@@ -1,0 +1,56 @@
+# Settings of the autopilot for the Columbus site. Copy to /etc/bgp-autopilot/columbus.toml and fill in every CHANGE-ME.
+# No secrets in here: tokens are files in /etc/bgp-autopilot/credentials. Another site gets its own copy under its own name.
+
+[netbox]
+url = "https://CHANGE-ME"
+# ca_file = "/etc/bgp-autopilot/netbox-ca.pem"     # only for a private CA
+token = "netbox-timer"                             # name of the credential file, never the token
+
+[site]
+keep = ["CHANGE-ME"]                               # NetBox site slug(s) that the cleanup keeps
+live_sites = []                                    # other sites whose routers still get their config from this NetBox
+node = "CHANGE-ME"                                 # NetBox device name of the router
+cluster = "CHANGE-ME"                              # NetBox cluster the new VMs are in; "" switches the VM job off
+
+[sessions]
+mode = "observe"                                   # "write" lets the timer add ready sessions
+max_per_run = 2
+settle_minutes = 5                                 # a new record must stay unchanged this long
+local = false                                      # true when this runs on the router itself
+# ansible_vars = { frr_extra_config = "..." }      # the same extra variables you give deploy.yml by hand
+
+[vms]
+mode = "observe"                                   # "write" lets the timer build VMs
+max_per_run = 1
+vmid_base = 20000                                  # VMID = this number + the NetBox id of the VM
+template = "debian-13"
+bridge = "CHANGE-ME"
+user = "admin"
+# Who can log in to a new VM when its NetBox record names no key. Keys in NetBox replace this one.
+# Without a key here and in NetBox, no VM is made. Using this file for another network? Put your own key here.
+ssh_keys = ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAIkv15reYYeMjWEjg0pbWByOnzqCvqN6LJbiDa6bs+A admin@austinh.dev"]
+nameservers = []
+# gateways = { "192.0.2.0/24" = "192.0.2.1" }      # for prefixes without vm_gateway in NetBox
+
+[proxmox]
+url = "https://CHANGE-ME:8006"
+ca_file = "/etc/bgp-autopilot/pve-root-ca.pem"
+token = "proxmox"                                  # name of the credential file
+node = "CHANGE-ME"
+pool = "autopilot"
+storage = "CHANGE-ME"
+allowed_bridges = ["CHANGE-ME"]
+memory_reserve_mb = 4096
+disk_reserve_gb = 50
+max_cores = 8
+max_memory_mb = 16384
+max_disk_gb = 200
+confirm = "agent"                                  # "running" when the template has no guest agent
+
+[limits]
+max_shrink_percent = 20                            # stop when NetBox suddenly shows this much less
+max_attempts = 5
+
+[alerts]
+# webhook = "webhook"                              # name of a credential file that holds the address
+# mail_to = "you@example.com"                      # needs /usr/sbin/sendmail

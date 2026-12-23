@@ -1,0 +1,61 @@
+---
+# Compares the config for one router with what it runs, and writes the answer to autopilot_result on this machine.
+# Used by the autopilot, always with --check: nothing on the router is changed.
+- name: Build the model from the data the autopilot checked
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  become: false
+  roles:
+    - role: netbox_model
+  tasks:
+    - name: Only with --check, and only one router
+      ansible.builtin.assert:
+        that:
+          - ansible_check_mode
+          - bgp_limit in bgp_model_data.nodes
+          - bgp_model_data.nodes[bgp_limit].is_router
+          - bgp_model_data.nodes[bgp_limit].routing_daemon == 'frr'
+        fail_msg: "{{ bgp_limit }} must be an active router in NetBox with routing_daemon frr, and this playbook must run with --check"
+
+    - name: Add the router
+      ansible.builtin.add_host:
+        name: "{{ bgp_limit }}"
+        groups: [autopilot_router]
+        ansible_host: "{{ bgp_model_data.nodes[bgp_limit].mgmt_ip | default(omit) }}"
+        ansible_user: "{{ bgp_model_data.nodes[bgp_limit].ansible_user | default(omit) }}"
+        ansible_connection: "{{ 'local' if bgp_limit == lookup('ansible.builtin.env', 'BGP_AUTO_LOCAL_MACHINE') else (bgp_connection | default('ssh')) }}"
+      changed_when: false
+
+- name: Compare
+  hosts: autopilot_router
+  become: true
+  gather_facts: true
+  gather_subset: [min]
+  vars:
+    bgp_daemon: frr
+  tasks:
+    - name: Compare with the running config
+      block:
+        - name: The FRR role stops after the comparison
+          ansible.builtin.include_role:
+            name: bgp_router_frr
+        - name: Result
+          ansible.builtin.set_fact:
+            autopilot_plan: "{{ frr_plan }}"
+      rescue:
+        - name: Refused or failed
+          ansible.builtin.set_fact:
+            autopilot_plan: >-
+              {{ frr_plan if frr_plan is defined and frr_plan.state | default('') == 'refused'
+                 else {'state': 'failed', 'changed': false, 'error': ansible_failed_result.msg | default('unknown') | string} }}
+    - name: Hand the answer over
+      ansible.builtin.copy:
+        dest: "{{ autopilot_result }}"
+        mode: "0600"
+        content: "{{ autopilot_plan | to_json }}"
+      delegate_to: localhost
+      become: false
+      check_mode: false
+      diff: false
+      changed_when: false

@@ -1,0 +1,1018 @@
+{
+"calls": {
+"GET /access/permissions": {
+"check": null,
+"parameters": {
+"path": {
+"optional": 1,
+"type": "string"
+},
+"userid": {
+"optional": 1,
+"pattern": "(?^:^(?^:[^\\s:/]+)\\@(?^:[A-Za-z][A-Za-z0-9\\.\\-_]+)(?:!(?^:[A-Za-z][A-Za-z0-9\\.\\-_]+))?\\z)",
+"type": "string"
+}
+}
+},
+"GET /cluster/nextid": {
+"check": null,
+"parameters": {
+"vmid": {
+"format": "pve-vmid",
+"maximum": 999999999,
+"minimum": 100,
+"optional": 1,
+"type": "integer"
+}
+}
+},
+"GET /cluster/resources": {
+"check": null,
+"parameters": {
+"type": {
+"enum": [
+"vm",
+"storage",
+"node",
+"sdn"
+],
+"optional": 1,
+"type": "string"
+}
+}
+},
+"GET /nodes/{node}/lxc/{vmid}/config": {
+"check": [
+"perm",
+"/vms/{vmid}",
+[
+"VM.Audit"
+]
+],
+"parameters": {
+"current": {
+"optional": 1,
+"type": "boolean"
+},
+"node": {
+"format": "pve-node",
+"type": "string"
+},
+"snapshot": {
+"format": "pve-configid",
+"maxLength": 40,
+"optional": 1,
+"type": "string"
+},
+"vmid": {
+"format": "pve-vmid",
+"maximum": 999999999,
+"minimum": 100,
+"type": "integer"
+}
+}
+},
+"GET /nodes/{node}/network": {
+"check": null,
+"parameters": {
+"node": {
+"format": "pve-node",
+"type": "string"
+},
+"type": {
+"enum": [
+"bridge",
+"bond",
+"eth",
+"alias",
+"vlan",
+"fabric",
+"OVSBridge",
+"OVSBond",
+"OVSPort",
+"OVSIntPort",
+"vnet",
+"any_bridge",
+"any_local_bridge",
+"include_sdn"
+],
+"optional": 1,
+"type": "string"
+}
+}
+},
+"GET /nodes/{node}/qemu/{vmid}/agent/network-get-interfaces": {
+"check": [
+"perm",
+"/vms/{vmid}",
+[
+"VM.GuestAgent.Audit",
+"VM.GuestAgent.Unrestricted"
+],
+"any",
+1
+],
+"parameters": {
+"node": {
+"format": "pve-node",
+"type": "string"
+},
+"vmid": {
+"format": "pve-vmid",
+"maximum": 999999999,
+"minimum": 100,
+"type": "integer"
+}
+}
+},
+"GET /nodes/{node}/qemu/{vmid}/config": {
+"check": [
+"perm",
+"/vms/{vmid}",
+[
+"VM.Audit"
+]
+],
+"parameters": {
+"current": {
+"optional": 1,
+"type": "boolean"
+},
+"node": {
+"format": "pve-node",
+"type": "string"
+},
+"snapshot": {
+"format": "pve-configid",
+"maxLength": 40,
+"optional": 1,
+"type": "string"
+},
+"vmid": {
+"format": "pve-vmid",
+"maximum": 999999999,
+"minimum": 100,
+"type": "integer"
+}
+}
+},
+"GET /nodes/{node}/qemu/{vmid}/status/current": {
+"check": [
+"perm",
+"/vms/{vmid}",
+[
+"VM.Audit"
+]
+],
+"parameters": {
+"node": {
+"format": "pve-node",
+"type": "string"
+},
+"vmid": {
+"format": "pve-vmid",
+"maximum": 999999999,
+"minimum": 100,
+"type": "integer"
+}
+}
+},
+"GET /nodes/{node}/status": {
+"check": [
+"perm",
+"/nodes/{node}",
+[
+"Sys.Audit"
+]
+],
+"parameters": {
+"node": {
+"format": "pve-node",
+"type": "string"
+}
+}
+},
+"GET /nodes/{node}/storage/{storage}/status": {
+"check": [
+"perm",
+"/storage/{storage}",
+[
+"Datastore.Audit",
+"Datastore.AllocateSpace"
+],
+"any",
+1
+],
+"parameters": {
+"node": {
+"format": "pve-node",
+"type": "string"
+},
+"storage": {
+"format": "pve-storage-id",
+"type": "string"
+}
+}
+},
+"GET /nodes/{node}/tasks/{upid}/status": {
+"check": null,
+"parameters": {
+"node": {
+"format": "pve-node",
+"type": "string"
+},
+"upid": {
+"type": "string"
+}
+}
+},
+"GET /version": {
+"check": null,
+"parameters": {}
+},
+"POST /nodes/{node}/qemu/{vmid}/clone": {
+"check": [
+"and",
+[
+"perm",
+"/vms/{vmid}",
+[
+"VM.Clone"
+]
+],
+[
+"or",
+[
+"perm",
+"/vms/{newid}",
+[
+"VM.Allocate"
+]
+],
+[
+"perm",
+"/pool/{pool}",
+[
+"VM.Allocate"
+],
+"require_param",
+"pool"
+]
+]
+],
+"parameters": {
+"bwlimit": {
+"minimum": "0",
+"optional": 1,
+"type": "integer"
+},
+"description": {
+"optional": 1,
+"type": "string"
+},
+"format": {
+"enum": [
+"raw",
+"qcow2",
+"vmdk"
+],
+"optional": 1,
+"type": "string"
+},
+"full": {
+"optional": 1,
+"type": "boolean"
+},
+"name": {
+"format": "dns-name",
+"optional": 1,
+"type": "string"
+},
+"newid": {
+"format": "pve-vmid",
+"maximum": 999999999,
+"minimum": 100,
+"type": "integer"
+},
+"node": {
+"format": "pve-node",
+"type": "string"
+},
+"pool": {
+"format": "pve-poolid",
+"optional": 1,
+"type": "string"
+},
+"snapname": {
+"format": "pve-configid",
+"maxLength": 40,
+"optional": 1,
+"type": "string"
+},
+"storage": {
+"format": "pve-storage-id",
+"optional": 1,
+"type": "string"
+},
+"target": {
+"format": "pve-node",
+"optional": 1,
+"type": "string"
+},
+"vmid": {
+"format": "pve-vmid",
+"maximum": 999999999,
+"minimum": 100,
+"type": "integer"
+}
+}
+},
+"POST /nodes/{node}/qemu/{vmid}/config": {
+"check": [
+"perm",
+"/vms/{vmid}",
+[
+"VM.Config.Disk",
+"VM.Config.CDROM",
+"VM.Config.CPU",
+"VM.Config.Memory",
+"VM.Config.Network",
+"VM.Config.HWType",
+"VM.Config.Options",
+"VM.Config.Cloudinit"
+],
+"any",
+1
+],
+"parameters": {
+"acpi": {
+"optional": 1,
+"type": "boolean"
+},
+"affinity": {
+"format": "pve-cpuset",
+"optional": 1,
+"type": "string"
+},
+"agent": {
+"optional": 1,
+"type": "string"
+},
+"allow-ksm": {
+"optional": 1,
+"type": "boolean"
+},
+"amd-sev": {
+"format": "pve-qemu-sev-fmt",
+"optional": 1,
+"type": "string"
+},
+"arch": {
+"enum": [
+"x86_64",
+"aarch64"
+],
+"optional": 1,
+"type": "string"
+},
+"args": {
+"optional": 1,
+"type": "string"
+},
+"audio0": {
+"optional": 1,
+"type": "string"
+},
+"autostart": {
+"optional": 1,
+"type": "boolean"
+},
+"background_delay": {
+"maximum": 30,
+"minimum": 1,
+"optional": 1,
+"type": "integer"
+},
+"balloon": {
+"minimum": 0,
+"optional": 1,
+"type": "integer"
+},
+"bios": {
+"enum": [
+"seabios",
+"ovmf"
+],
+"optional": 1,
+"type": "string"
+},
+"boot": {
+"format": "pve-qm-boot",
+"optional": 1,
+"type": "string"
+},
+"bootdisk": {
+"format": "pve-qm-bootdisk",
+"optional": 1,
+"pattern": "(ide|sata|scsi|virtio)\\d+",
+"type": "string"
+},
+"cdrom": {
+"format": "pve-qm-ide",
+"optional": 1,
+"type": "string"
+},
+"cicustom": {
+"format": "pve-qm-cicustom",
+"optional": 1,
+"type": "string"
+},
+"cipassword": {
+"optional": 1,
+"type": "string"
+},
+"citype": {
+"enum": [
+"configdrive2",
+"nocloud",
+"opennebula"
+],
+"optional": 1,
+"type": "string"
+},
+"ciupgrade": {
+"optional": 1,
+"type": "boolean"
+},
+"ciuser": {
+"optional": 1,
+"type": "string"
+},
+"cores": {
+"minimum": 1,
+"optional": 1,
+"type": "integer"
+},
+"cpu": {
+"format": "pve-vm-cpu-conf",
+"optional": 1,
+"type": "string"
+},
+"cpulimit": {
+"maximum": 128,
+"minimum": 0,
+"optional": 1,
+"type": "number"
+},
+"cpuunits": {
+"maximum": 262144,
+"minimum": 1,
+"optional": 1,
+"type": "integer"
+},
+"delete": {
+"format": "pve-configid-list",
+"optional": 1,
+"type": "string"
+},
+"description": {
+"maxLength": 8192,
+"optional": 1,
+"type": "string"
+},
+"digest": {
+"maxLength": 40,
+"optional": 1,
+"type": "string"
+},
+"efidisk0": {
+"optional": 1,
+"type": "string"
+},
+"force": {
+"optional": 1,
+"type": "boolean"
+},
+"freeze": {
+"optional": 1,
+"type": "boolean"
+},
+"hookscript": {
+"format": "pve-volume-id",
+"optional": 1,
+"type": "string"
+},
+"hostpci[n]": {
+"format": "pve-qm-hostpci",
+"optional": 1,
+"type": "string"
+},
+"hotplug": {
+"format": "pve-hotplug-features",
+"optional": 1,
+"type": "string"
+},
+"hugepages": {
+"enum": [
+"any",
+"2",
+"1024"
+],
+"optional": 1,
+"type": "string"
+},
+"ide[n]": {
+"optional": 1,
+"type": "string"
+},
+"import-working-storage": {
+"format": "pve-storage-id",
+"optional": 1,
+"type": "string"
+},
+"intel-tdx": {
+"format": "pve-qemu-tdx-fmt",
+"optional": 1,
+"type": "string"
+},
+"ipconfig[n]": {
+"format": "pve-qm-ipconfig",
+"optional": 1,
+"type": "string"
+},
+"ivshmem": {
+"optional": 1,
+"type": "string"
+},
+"keephugepages": {
+"optional": 1,
+"type": "boolean"
+},
+"keyboard": {
+"enum": [
+"de",
+"de-ch",
+"da",
+"en-gb",
+"en-us",
+"es",
+"fi",
+"fr",
+"fr-be",
+"fr-ca",
+"fr-ch",
+"hu",
+"is",
+"it",
+"ja",
+"lt",
+"mk",
+"nl",
+"no",
+"pl",
+"pt",
+"pt-br",
+"sv",
+"sl",
+"tr"
+],
+"optional": 1,
+"type": "string"
+},
+"kvm": {
+"optional": 1,
+"type": "boolean"
+},
+"localtime": {
+"optional": 1,
+"type": "boolean"
+},
+"lock": {
+"enum": [
+"backup",
+"clone",
+"create",
+"import",
+"migrate",
+"rollback",
+"snapshot",
+"snapshot-delete",
+"suspending",
+"suspended"
+],
+"optional": 1,
+"type": "string"
+},
+"machine": {
+"optional": 1,
+"type": "string"
+},
+"memory": {
+"optional": 1,
+"type": "string"
+},
+"migrate_downtime": {
+"minimum": 0,
+"optional": 1,
+"type": "number"
+},
+"migrate_speed": {
+"minimum": 0,
+"optional": 1,
+"type": "integer"
+},
+"name": {
+"format": "dns-name",
+"optional": 1,
+"type": "string"
+},
+"nameserver": {
+"format": "address-list",
+"optional": 1,
+"type": "string"
+},
+"net[n]": {
+"optional": 1,
+"type": "string"
+},
+"node": {
+"format": "pve-node",
+"type": "string"
+},
+"numa": {
+"optional": 1,
+"type": "boolean"
+},
+"numa[n]": {
+"optional": 1,
+"type": "string"
+},
+"onboot": {
+"optional": 1,
+"type": "boolean"
+},
+"ostype": {
+"enum": [
+"other",
+"wxp",
+"w2k",
+"w2k3",
+"w2k8",
+"wvista",
+"win7",
+"win8",
+"win10",
+"win11",
+"l24",
+"l26",
+"solaris"
+],
+"optional": 1,
+"type": "string"
+},
+"parallel[n]": {
+"optional": 1,
+"pattern": "/dev/parport\\d+|/dev/usb/lp\\d+",
+"type": "string"
+},
+"protection": {
+"optional": 1,
+"type": "boolean"
+},
+"reboot": {
+"optional": 1,
+"type": "boolean"
+},
+"revert": {
+"format": "pve-configid-list",
+"optional": 1,
+"type": "string"
+},
+"rng0": {
+"format": "pve-qm-rng",
+"optional": 1,
+"type": "string"
+},
+"sata[n]": {
+"optional": 1,
+"type": "string"
+},
+"scsi[n]": {
+"optional": 1,
+"type": "string"
+},
+"scsihw": {
+"enum": [
+"lsi",
+"lsi53c810",
+"virtio-scsi-pci",
+"virtio-scsi-single",
+"megasas",
+"pvscsi"
+],
+"optional": 1,
+"type": "string"
+},
+"searchdomain": {
+"optional": 1,
+"type": "string"
+},
+"serial[n]": {
+"optional": 1,
+"pattern": "(/dev/[^,]+|socket)",
+"type": "string"
+},
+"shares": {
+"maximum": 50000,
+"minimum": 0,
+"optional": 1,
+"type": "integer"
+},
+"skiplock": {
+"optional": 1,
+"type": "boolean"
+},
+"smbios1": {
+"format": "pve-qm-smbios1",
+"maxLength": 512,
+"optional": 1,
+"type": "string"
+},
+"smp": {
+"minimum": 1,
+"optional": 1,
+"type": "integer"
+},
+"sockets": {
+"minimum": 1,
+"optional": 1,
+"type": "integer"
+},
+"spice_enhancements": {
+"optional": 1,
+"type": "string"
+},
+"sshkeys": {
+"format": "urlencoded",
+"optional": 1,
+"type": "string"
+},
+"startdate": {
+"optional": 1,
+"pattern": "(now|\\d{4}-\\d{1,2}-\\d{1,2}(T\\d{1,2}:\\d{1,2}:\\d{1,2})?)",
+"type": "string"
+},
+"startup": {
+"format": "pve-startup-order",
+"optional": 1,
+"type": "string"
+},
+"tablet": {
+"optional": 1,
+"type": "boolean"
+},
+"tags": {
+"format": "pve-tag-list",
+"optional": 1,
+"type": "string"
+},
+"tdf": {
+"optional": 1,
+"type": "boolean"
+},
+"template": {
+"optional": 1,
+"type": "boolean"
+},
+"tpmstate0": {
+"optional": 1,
+"type": "string"
+},
+"unused[n]": {
+"optional": 1,
+"type": "string"
+},
+"usb[n]": {
+"optional": 1,
+"type": "string"
+},
+"vcpus": {
+"minimum": 1,
+"optional": 1,
+"type": "integer"
+},
+"vga": {
+"optional": 1,
+"type": "string"
+},
+"virtio[n]": {
+"optional": 1,
+"type": "string"
+},
+"virtiofs[n]": {
+"optional": 1,
+"type": "string"
+},
+"vmgenid": {
+"optional": 1,
+"pattern": "(?:[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}|[01])",
+"type": "string"
+},
+"vmid": {
+"format": "pve-vmid",
+"maximum": 999999999,
+"minimum": 100,
+"type": "integer"
+},
+"vmstatestorage": {
+"format": "pve-storage-id",
+"optional": 1,
+"type": "string"
+},
+"watchdog": {
+"format": "pve-qm-watchdog",
+"optional": 1,
+"type": "string"
+}
+}
+},
+"POST /nodes/{node}/qemu/{vmid}/status/start": {
+"check": [
+"perm",
+"/vms/{vmid}",
+[
+"VM.PowerMgmt"
+]
+],
+"parameters": {
+"force-cpu": {
+"optional": 1,
+"type": "string"
+},
+"machine": {
+"optional": 1,
+"type": "string"
+},
+"migratedfrom": {
+"format": "pve-node",
+"optional": 1,
+"type": "string"
+},
+"migration_network": {
+"format": "CIDR",
+"optional": 1,
+"type": "string"
+},
+"migration_type": {
+"enum": [
+"secure",
+"insecure"
+],
+"optional": 1,
+"type": "string"
+},
+"nets-host-mtu": {
+"optional": 1,
+"pattern": "net\\d+=\\d+(,net\\d+=\\d+)*",
+"type": "string"
+},
+"node": {
+"format": "pve-node",
+"type": "string"
+},
+"skiplock": {
+"optional": 1,
+"type": "boolean"
+},
+"stateuri": {
+"maxLength": 128,
+"optional": 1,
+"type": "string"
+},
+"sync-time-on-resume": {
+"optional": 1,
+"type": "boolean"
+},
+"targetstorage": {
+"format": "storage-pair-list",
+"optional": 1,
+"type": "string"
+},
+"timeout": {
+"minimum": 0,
+"optional": 1,
+"type": "integer"
+},
+"vmid": {
+"format": "pve-vmid",
+"maximum": 999999999,
+"minimum": 100,
+"type": "integer"
+},
+"with-conntrack-state": {
+"optional": 1,
+"type": "boolean"
+}
+}
+},
+"PUT /nodes/{node}/qemu/{vmid}/resize": {
+"check": [
+"perm",
+"/vms/{vmid}",
+[
+"VM.Config.Disk"
+]
+],
+"parameters": {
+"digest": {
+"maxLength": 40,
+"optional": 1,
+"type": "string"
+},
+"disk": {
+"enum": [
+"ide0",
+"ide1",
+"ide2",
+"ide3",
+"scsi0",
+"scsi1",
+"scsi2",
+"scsi3",
+"scsi4",
+"scsi5",
+"scsi6",
+"scsi7",
+"scsi8",
+"scsi9",
+"scsi10",
+"scsi11",
+"scsi12",
+"scsi13",
+"scsi14",
+"scsi15",
+"scsi16",
+"scsi17",
+"scsi18",
+"scsi19",
+"scsi20",
+"scsi21",
+"scsi22",
+"scsi23",
+"scsi24",
+"scsi25",
+"scsi26",
+"scsi27",
+"scsi28",
+"scsi29",
+"scsi30",
+"virtio0",
+"virtio1",
+"virtio2",
+"virtio3",
+"virtio4",
+"virtio5",
+"virtio6",
+"virtio7",
+"virtio8",
+"virtio9",
+"virtio10",
+"virtio11",
+"virtio12",
+"virtio13",
+"virtio14",
+"virtio15",
+"sata0",
+"sata1",
+"sata2",
+"sata3",
+"sata4",
+"sata5",
+"efidisk0",
+"tpmstate0"
+],
+"type": "string"
+},
+"node": {
+"format": "pve-node",
+"type": "string"
+},
+"size": {
+"pattern": "\\+?\\d+(\\.\\d+)?[KMGT]?",
+"type": "string"
+},
+"skiplock": {
+"optional": 1,
+"type": "boolean"
+},
+"vmid": {
+"format": "pve-vmid",
+"maximum": 999999999,
+"minimum": 100,
+"type": "integer"
+}
+}
+}
+},
+"source": "pve-docs 9.3.1 api-viewer/apidoc.js"
+}

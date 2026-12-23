@@ -6,3 +6,16 @@
 ﻿################################################################################
 __pycache__/
 *.pyc
+
+# NetBox exports, plans and autopilot state hold passwords. They belong outside the repository.
+/backups/
+/runs/
+*.toml.local
+full.json
+shareable.json
+manifest.json
+plan.json
+baseline.json
+audit.jsonl
+/state.json
+/credentials/
