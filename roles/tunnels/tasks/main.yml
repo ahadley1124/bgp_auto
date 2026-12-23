@@ -49,16 +49,16 @@
     mode: "0644"
   notify: reload systemd
 
-- name: Start BIRD only after the tunnels exist
+- name: Start the routing daemon only after the tunnels exist
   ansible.builtin.file:
-    path: /etc/systemd/system/bird.service.d
+    path: "/etc/systemd/system/{{ bgp_daemon | default('bird') }}.service.d"
     state: directory
     mode: "0755"
 
-- name: BIRD ordering drop-in
+- name: Ordering drop-in
   ansible.builtin.template:
     src: bird-after-tunnels.conf.j2
-    dest: /etc/systemd/system/bird.service.d/bgp-auto.conf
+    dest: "/etc/systemd/system/{{ bgp_daemon | default('bird') }}.service.d/bgp-auto.conf"
     mode: "0644"
   notify: reload systemd
 

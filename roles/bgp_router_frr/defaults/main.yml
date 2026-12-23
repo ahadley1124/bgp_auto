@@ -1,0 +1,43 @@
+---
+# Paths. The same as FRR's Debian packages; the tests move all of them.
+frr_conf_dir: /etc/frr
+frr_bin_dir: /usr/bin
+frr_lib_dir: /usr/lib/frr
+frr_reload_script: /usr/lib/frr/frr-reload.py
+frr_vty_socket: ""            # directory of the vty sockets, empty = FRR's default
+frr_bgpd_check_args: []       # extra arguments for `bgpd -C`
+frr_service: frr
+frr_manage_service: true
+frr_systemd_dir: /etc/systemd/system
+bgp_state_dir: /var/lib/bgp-auto
+frr_backup_dir: /var/backups/bgp-auto
+frr_backup_keep: 10
+frr_deploy_bin: /usr/local/sbin/bgp-auto-frr
+
+# Install FRR if vtysh is missing. frr-rpki-rtrlib is needed to reject RPKI invalid routes.
+frr_install: true
+frr_packages: [frr, frr-pythontools, frr-rpki-rtrlib]
+
+# After applying: sessions and OSPF adjacencies that were up get frr_health_wait seconds to be up again, and are
+# watched for at least frr_health_settle seconds. Otherwise the previous config goes back by itself. Keep the settle
+# time above ospf_dead + the 30 s iBGP hold time, or a broken underlay is noticed too late.
+frr_health_wait: 120
+frr_health_settle: 45
+# The router also puts the old config back when Ansible cannot reach it any more to confirm the change.
+frr_confirm_wait: 60
+
+# Things that are refused unless you say so.
+allow_unmanaged_removal: false            # delete sessions and other config that NetBox does not know
+frr_allow_peer_group_conversion: false    # reset sessions that are in a hand-written peer-group
+frr_allow_restart: false                  # restart a running FRR to enable a daemon or the rpki module
+frr_allow_untested_version: false         # run on an FRR other than 8.4
+
+# FRR does not take a rejected route back when its ROA is corrected. Learned routes are filtered again this often.
+frr_rpki_recheck_seconds: 3600
+
+# Raw FRR lines added to the rendered config, for what NetBox does not model (static routes, other sessions, ...).
+frr_extra_config: ""
+frr_max_prefix_restart_minutes: 5         # pause before a transit session that sent too many routes is retried
+bird_tier1_asns: [174, 209, 701, 1239, 1299, 2914, 3257, 3320, 3356, 3491, 5511, 6453, 6461, 6762, 6830, 7018, 12956]
+
+bgp_validate_only: false

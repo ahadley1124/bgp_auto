@@ -15,7 +15,7 @@ scrape_configs:
 {% endfor %}
   - job_name: bird
     static_configs:
-{% for n in prom_nodes if n.is_router %}
+{% for n in prom_nodes if n.is_router and hostvars.get(n.name, {}).get('routing_daemon', n.routing_daemon) != 'frr' %}
       - targets: ["{{ n.exporter_addr }}:{{ exporter_bird_port }}"]
         labels: {instance: "{{ n.name }}", site: "{{ n.site or '' }}", role: "{{ n.role }}"}
 {% endfor %}

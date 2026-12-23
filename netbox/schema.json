@@ -45,6 +45,13 @@
     },
     {
       "object": "dcim.device",
+      "name": "routing_daemon",
+      "type": "text",
+      "label": "Routing daemon",
+      "description": "bird (default) or frr"
+    },
+    {
+      "object": "dcim.device",
       "name": "bgp_primary",
       "type": "boolean",
       "label": "Primary BGP node",

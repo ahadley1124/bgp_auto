@@ -24,3 +24,7 @@ bgp_policy:
     203023: ix-rs       # Kawaii IX route servers (nl-1)
     24381: ix-rs        # BGP.Exchange / ixFabric route servers (vpn ixfabric netns)
     219040: customer    # Breezenodes downstream
+
+# Which routing daemon a router runs: bird (default) or frr. Set it per host, either as the NetBox device
+# custom field routing_daemon or as a host variable. Do not set it here: that would override NetBox.
+# routing_daemon: bird

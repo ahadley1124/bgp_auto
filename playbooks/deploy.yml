@@ -5,7 +5,7 @@
 #   1. mesh nodes join the Cloudflare Mesh (in parallel; records mesh_ip in NetBox). IX routers do not.
 #   2. localhost  re-read NetBox so the new mesh addresses are in the model
 #   3. routers    ONE AT A TIME, primary Vultr transit first, then the other transit, then IX
-#                 routers: tunnels (direct GRE, plus GRE over the mesh between the transits), RPKI validator, BIRD (validate -> apply -> health -> confirm
+#                 routers: tunnels (direct GRE, plus GRE over the mesh between the transits), RPKI validator, BIRD or FRR (validate -> apply -> health -> confirm
 #                 or roll back), exporters. Any failure stops the rollout before the next router.
 #   4. monitoring Prometheus on the monitoring VM
 #   5. legacy     hosts that are not managed above keep the old bird + gre roles
@@ -14,6 +14,7 @@
 #   bgp_limit=host1,host2   only these managed hosts (the order is kept)
 #   bgp_mesh=false          skip the Mesh play (addresses already in NetBox)
 #   bgp_connection=local    run on this machine instead of over ssh (tests)
+#   routing_daemon=frr      this host runs FRR instead of BIRD (host variable, or the NetBox field)
 #   device_name=<host>      same as bgp_limit, and limits the legacy play as before
 #
 # Validate without touching any host:  ansible-playbook playbooks/validate.yml
@@ -86,12 +87,26 @@
   order: inventory
   any_errors_fatal: true
   max_fail_percentage: 0
+  vars:
+    # The Ansible variable wins over the NetBox device custom field of the same name; the default is bird.
+    bgp_daemon: "{{ routing_daemon | default(hostvars['localhost'].bgp_model_data.nodes[inventory_hostname].routing_daemon, true) }}"
+  pre_tasks:
+    - name: The routing daemon is known and is the one on this router
+      tags: always
+      ansible.builtin.include_tasks:
+        file: tasks/routing_daemon.yml
+        apply:
+          tags: always
   roles:
     - role: tunnels
       when: not ansible_check_mode
       tags: tunnels
     - role: bgp_router
-      tags: bird
+      when: bgp_daemon == 'bird'
+      tags: [bird, routing]
+    - role: bgp_router_frr
+      when: bgp_daemon == 'frr'
+      tags: [frr, routing]
     - role: exporters
       tags: exporters
 
@@ -116,7 +131,7 @@
   roles:
     - role: bird
       tags: bird
-      when: inventory_hostname not in groups['bgp_managed'] | default([]) and inventory_hostname != 'localhost'
+      when: inventory_hostname not in groups['bgp_managed'] | default([]) and inventory_hostname != 'localhost' and routing_daemon | default('bird') == 'bird'
     - role: gre
       tags: gre
       when: inventory_hostname not in groups['bgp_managed'] | default([]) and inventory_hostname != 'localhost'

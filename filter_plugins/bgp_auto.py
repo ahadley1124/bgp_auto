@@ -26,6 +26,9 @@ ROLE_MON = "monitoring"
 ROUTER_ROLES = (ROLE_TRANSIT, ROLE_IX)
 MANAGED_ROLES = (ROLE_TRANSIT, ROLE_IX, ROLE_MON)
 
+# Which daemon a router runs: device custom field routing_daemon, or the Ansible variable of the same name.
+ROUTING_DAEMONS = ("bird", "frr")
+
 # "collector" is a route collector / looking glass feed (RouteViews, RIS): we export
 # everything we have learned and accept nothing back. It is the only class that exports
 # more than our own prefixes, so it is never inferred -- it must be set explicitly.
@@ -311,9 +314,13 @@ def _device_view(d, cfg, errors):
     rtr = cf.get("rpki_rtr") or ""
     if isinstance(rtr, list):
         rtr = ",".join(str(x) for x in rtr)
+    daemon = str(_val(cf.get("routing_daemon")) or "bird").strip().lower()
+    if daemon not in ROUTING_DAEMONS:
+        errors.append("%s: routing_daemon %r not in %s" % (d["name"], daemon, ROUTING_DAEMONS))
     return {
         "name": d["name"],
         "id": d.get("id"),
+        "routing_daemon": daemon,
         "role": role,
         "site": site,
         "status": _val(d.get("status")),
@@ -729,6 +736,7 @@ def build_model(raw, cfg=None):
         want_originate = d["originate"] if d["originate"] is not None else d["primary"]
         node = dict(d)
         node.update({
+            "disabled_neighbors": [s["remote_address"] for s in sessions.get(n, []) if not s["enabled"]],
             "rank": rank,
             "is_router": is_router,
             "ibgp": ibgp,

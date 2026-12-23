@@ -5,6 +5,8 @@
 - name: Load this host's model
   ansible.builtin.set_fact:
     exp_node: "{{ hostvars['localhost'].bgp_model_data.nodes[inventory_hostname] }}"
+    # FRR routers get the node exporter only; there is no FRR exporter yet.
+    exp_bird: "{{ hostvars['localhost'].bgp_model_data.nodes[inventory_hostname].is_router and bgp_daemon | default('bird') == 'bird' }}"
   no_log: true
 
 - name: Stop if there is no address to listen on
@@ -19,7 +21,7 @@
 
 - name: Install the exporters
   ansible.builtin.apt:
-    name: "{{ ['prometheus-node-exporter'] + (['prometheus-bird-exporter'] if exp_node.is_router else []) + (['nftables'] if exp_node.exporter_restricted else []) }}"
+    name: "{{ ['prometheus-node-exporter'] + (['prometheus-bird-exporter'] if exp_bird | bool else []) + (['nftables'] if exp_node.exporter_restricted else []) }}"
     state: present
     update_cache: true
   when: not ansible_check_mode
@@ -40,7 +42,7 @@
     content: |
       # {{ ansible_managed }}
       ARGS="-web.listen-address={{ exp_node.exporter_addr }}:{{ exporter_bird_port }} -bird.v2 -bird.socket={{ exporter_bird_socket }} -format.new=true"
-  when: exp_node.is_router
+  when: exp_bird | bool
   notify: restart bird exporter
 
 - name: Exporters enabled and running
@@ -48,7 +50,7 @@
     name: "{{ item }}"
     state: started
     enabled: true
-  loop: "{{ ['prometheus-node-exporter'] + (['prometheus-bird-exporter'] if exp_node.is_router else []) }}"
+  loop: "{{ ['prometheus-node-exporter'] + (['prometheus-bird-exporter'] if exp_bird | bool else []) }}"
   when: not ansible_check_mode
 
 - name: Restrict public exporters to the monitoring VM(s)

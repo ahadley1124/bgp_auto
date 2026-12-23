@@ -1,5 +1,6 @@
 ---
-# Renders every router's BIRD config from NetBox on THIS machine and parses it with `bird -p`.
+# Renders every router's BIRD (or FRR) config from NetBox on THIS machine and parses it with `bird -p`
+# (FRR routers: `vtysh -C` and `bgpd -C`, which need the frr package here).
 # No host is contacted and nothing is changed, so it is safe for pull requests and for a quick
 # "will this NetBox change be accepted?" check. Needs bird (any 2.x/3.x) on the machine running it.
 #   ansible-playbook -i localhost, playbooks/validate.yml
@@ -20,7 +21,7 @@
 
     - name: Render and parse each router
       ansible.builtin.include_role:
-        name: bgp_router
+        name: "{{ 'bgp_router_frr' if routing_daemon | default(router.value.routing_daemon, true) == 'frr' else 'bgp_router' }}"
         tasks_from: render.yml
       vars:
         render_node: "{{ router.value }}"
@@ -33,4 +34,4 @@
 
     - name: Summary
       ansible.builtin.debug:
-        msg: "{{ bgp_model_data.nodes | dict2items | selectattr('value.is_router') | map(attribute='key') | list }} parsed OK by bird -p"
+        msg: "{{ bgp_model_data.nodes | dict2items | selectattr('value.is_router') | map(attribute='key') | list }} parsed OK"

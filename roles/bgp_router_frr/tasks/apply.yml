@@ -1,0 +1,192 @@
+---
+- name: Options for the deploy tool
+  ansible.builtin.set_fact:
+    frr_tool_args: >-
+      {{ ['--bindir', frr_bin_dir, '--libdir', frr_lib_dir, '--confdir', frr_conf_dir, '--reload-script', frr_reload_script,
+          '--state-dir', bgp_state_dir, '--backup-dir', frr_backup_dir, '--keep', frr_backup_keep | string,
+          '--wait', frr_health_wait | string, '--settle', frr_health_settle | string]
+         + (['--vty-socket', frr_vty_socket] if frr_vty_socket else [])
+         + (['--allow-unmanaged-removal'] if allow_unmanaged_removal | bool else [])
+         + (['--allow-peer-group-conversion'] if frr_allow_peer_group_conversion | bool else [])
+         + (['--allow-untested-version'] if frr_allow_untested_version | bool else [])
+         + frr_rendered.sessions | map('regex_replace', '^', '--known=') | list
+         + frr_bgpd_check_args | map('regex_replace', '^', '--bgpd-arg=') | list }}
+
+# ---- daemons
+- name: Which FRR daemons have to be switched on
+  ansible.builtin.command:
+    argv: "{{ [frr_staging.path ~ '/bgp-auto-frr', 'daemons', '--confdir', frr_conf_dir, '--need', frr_rendered.daemons | join(',')] + (['--rpki'] if bgp_node.rtr_servers | length > 0 else []) }}"
+  register: frr_daemons_raw
+  changed_when: false
+  check_mode: false
+  when: frr_manage_service | bool
+
+- name: Switch the daemons on
+  when: frr_manage_service | bool and (frr_daemons_raw.stdout_lines | last | from_json).changed
+  vars:
+    frr_daemons: "{{ frr_daemons_raw.stdout_lines | last | from_json }}"
+  block:
+    - name: Stop when that would restart a router that is in use
+      ansible.builtin.fail:
+        msg: >-
+          {{ inventory_hostname }}: {{ frr_conf_dir }}/daemons needs {{ frr_daemons.todo | join(', ') }}. That takes an FRR restart, which drops
+          every session ({{ frr_daemons.running | join(', ') }} in use). Set frr_allow_restart=true when that is acceptable. Nothing was changed.
+      when: frr_daemons.disruptive and not (frr_allow_restart | bool)
+
+    - name: A dry run stops here, because the needed daemons are not running yet
+      ansible.builtin.fail:
+        msg: "{{ inventory_hostname }}: a real run would first enable {{ frr_daemons.todo | join(', ') }} and restart FRR; the config cannot be compared before that."
+      when: ansible_check_mode
+
+    - name: Write the daemons file
+      ansible.builtin.command:
+        argv: "{{ [frr_staging.path ~ '/bgp-auto-frr', 'daemons', '--write', '--confdir', frr_conf_dir, '--need', frr_rendered.daemons | join(',')] + (['--rpki'] if bgp_node.rtr_servers | length > 0 else []) }}"
+      changed_when: true
+
+    - name: Restart FRR
+      ansible.builtin.command: "systemctl restart {{ frr_service }}"
+      changed_when: true
+
+- name: FRR starts at boot
+  ansible.builtin.command: "systemctl enable --now {{ frr_service }}"
+  changed_when: false
+  when: frr_manage_service | bool and not ansible_check_mode
+
+# ---- what will change; refuses unsafe changes
+- name: Compare with the running config
+  ansible.builtin.command:
+    argv: "{{ [frr_staging.path ~ '/bgp-auto-frr', 'plan', frr_staging.path ~ '/frr.conf'] + frr_tool_args }}"
+  register: frr_plan_raw
+  changed_when: (frr_plan_raw.stdout_lines | last | from_json).changed
+  failed_when: false
+  check_mode: false
+
+- name: Result of the comparison
+  ansible.builtin.set_fact:
+    frr_plan: "{{ frr_plan_raw.stdout_lines | default([], true) | last | default('{}') | from_json }}"
+
+- name: Stop when the change is refused
+  ansible.builtin.fail:
+    msg: "{{ [inventory_hostname ~ ': nothing was changed.'] + (frr_plan.error | default(frr_plan_raw.stderr | default(frr_plan_raw.msg | default('no output')))).splitlines() }}"
+  when: frr_plan.state | default('') != 'planned'
+
+- name: Changes (passwords hidden)
+  ansible.builtin.debug:
+    msg: "{{ {'diff': frr_plan.diff.splitlines(), 'sessions removed': frr_plan.removes, 'sessions reset': frr_plan.resets} }}"
+  when: frr_plan.changed
+
+# ---- apply
+- name: Apply
+  when: not ansible_check_mode
+  block:
+    - name: State directory
+      ansible.builtin.file:
+        path: "{{ bgp_state_dir }}"
+        state: directory
+        mode: "0750"
+
+    - name: Install the deploy tool (also for a rollback by hand)
+      ansible.builtin.copy:
+        src: bgp-auto-frr
+        dest: "{{ frr_deploy_bin }}"
+        mode: "0755"
+
+    - name: Record the state when nothing changes
+      ansible.builtin.command:
+        argv: "{{ [frr_deploy_bin, 'apply', frr_staging.path ~ '/frr.conf'] + frr_tool_args }}"
+      register: frr_same
+      changed_when: (frr_same.stdout_lines | last | from_json).changed
+      when: not frr_plan.changed
+
+    - name: Apply the change and wait for the sessions
+      when: frr_plan.changed
+      vars:
+        frr_run: "{{ frr_staging.path | basename }}"
+      block:
+        # Detached: if the change cuts the SSH connection, the router still finishes or undoes it.
+        - name: Start applying
+          ansible.builtin.command:
+            argv: "{{ [frr_deploy_bin, 'apply', frr_staging.path ~ '/frr.conf', '--run', frr_run, '--confirm-wait', frr_confirm_wait | string] + frr_tool_args }}"
+          async: "{{ 3 * (frr_health_wait | int) + (frr_confirm_wait | int) + 300 }}"
+          poll: 0
+          changed_when: true
+
+        - name: Wait until the router is happy
+          ansible.builtin.command:
+            argv: ["{{ frr_deploy_bin }}", await, "{{ frr_run }}", --state-dir, "{{ bgp_state_dir }}", --wait, "{{ 3 * (frr_health_wait | int) + 240 }}"]
+          register: frr_wait
+          changed_when: false
+
+        - name: Confirm, which proves the router is still reachable
+          ansible.builtin.command:
+            argv: ["{{ frr_deploy_bin }}", confirm, "{{ frr_run }}", --state-dir, "{{ bgp_state_dir }}"]
+          changed_when: false
+          when: (frr_wait.stdout_lines | last | from_json).state == 'awaiting-confirm'
+
+        - name: Wait for the end of the run
+          ansible.builtin.command:
+            argv: ["{{ frr_deploy_bin }}", await, "{{ frr_run }}", --final, --state-dir, "{{ bgp_state_dir }}", --wait, "{{ 3 * (frr_health_wait | int) + 240 }}"]
+          register: frr_final
+          changed_when: false
+
+    - name: Result
+      ansible.builtin.set_fact:
+        frr_result: "{{ ((frr_final.stdout_lines | default([], true)) or (frr_same.stdout_lines | default([], true))) | last | from_json }}"
+
+    - name: Stop the rollout
+      ansible.builtin.fail:
+        msg: >-
+          {{ [inventory_hostname ~ ': the new FRR config was '
+              ~ {'rolled-back': 'bad and the previous config is back.', 'rollback-failed': 'bad and THE PREVIOUS CONFIG COULD NOT BE RESTORED COMPLETELY. Look at this router now. Backup: ' ~ frr_result.backup | default('?')}.get(frr_result.state, 'not applied.')
+              ~ ' Later routers were not touched.']
+             + (frr_result.error | default('')).splitlines() + frr_result.still_wrong | default([]) }}
+      when: frr_result.state not in ['applied', 'unchanged']
+
+    - name: Sessions after the change
+      ansible.builtin.debug:
+        msg: "{{ {'state': frr_result.state, 'reset by this change': frr_result.reset | default([]), 'not up (were not up before either)': frr_result.down | default([]), 'routes received before and after': frr_result.received | default({})} }}"
+
+# FRR does not re-check routes it accepted before the validator was connected. See rpki-check in bgp-auto-frr.
+- name: Re-check routes when the RPKI validator comes up
+  when: frr_manage_service | bool and not ansible_check_mode
+  vars:
+    frr_watch: "{{ bgp_node.rtr_servers | length > 0 }}"
+  block:
+    - name: Units for the RPKI re-check
+      ansible.builtin.copy:
+        dest: "{{ frr_systemd_dir }}/bgp-auto-frr-rpki.{{ item.kind }}"
+        mode: "0644"
+        content: "{{ item.text }}"
+      loop:
+        - kind: service
+          text: |
+            # Written by bgp_auto (roles/bgp_router_frr).
+            [Unit]
+            Description=bgp_auto: re-check BGP routes after the RPKI validator came up
+            After={{ frr_service }}.service
+            [Service]
+            Type=oneshot
+            ExecStart={{ frr_deploy_bin }} rpki-check --recheck {{ frr_rpki_recheck_seconds }} --state-dir {{ bgp_state_dir }}{{ ' --vty-socket ' ~ frr_vty_socket if frr_vty_socket else '' }}
+        - kind: timer
+          text: |
+            # Written by bgp_auto (roles/bgp_router_frr).
+            [Unit]
+            Description=bgp_auto: RPKI re-check, every minute
+            [Timer]
+            OnBootSec=30s
+            OnUnitActiveSec=60s
+            AccuracySec=5s
+            [Install]
+            WantedBy=timers.target
+      loop_control:
+        label: "{{ item.kind }}"
+      register: frr_units
+
+    - name: Reload systemd
+      ansible.builtin.command: systemctl daemon-reload
+      changed_when: true
+      when: frr_units is changed
+
+    - name: Timer on, or off when this router has no validator
+      ansible.builtin.command: "systemctl {{ 'enable' if frr_watch else 'disable' }} --now bgp-auto-frr-rpki.timer"
+      changed_when: false

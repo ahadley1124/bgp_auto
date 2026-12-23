@@ -1,0 +1,60 @@
+---
+# Render a node's FRR config into render_dir and check it. Inputs: render_node, render_dir.
+# Also used by playbooks/validate.yml, so it must not need a running FRR.
+- name: Render the FRR config
+  ansible.builtin.set_fact:
+    frr_rendered: >-
+      {{ render_node | bgp_frr_render(hostvars['localhost'].bgp_irr_data, {
+           'extra_config': frr_extra_config,
+           'max_prefix_restart_minutes': frr_max_prefix_restart_minutes,
+           'tier1_asns': bird_tier1_asns,
+           'mgmt_ifname': (bgp_tunnel | default({})).mgmt_ifname | default('mgmt0')}) }}
+  no_log: true
+
+- name: Stop when FRR cannot do what NetBox asks for
+  ansible.builtin.fail:
+    msg: "{{ ['Not possible with FRR, nothing was changed:'] + frr_rendered.errors }}"
+  when: frr_rendered.errors | length > 0
+
+- name: Things to know about this router
+  ansible.builtin.debug:
+    msg: "{{ frr_rendered.warnings }}"
+  when: frr_rendered.warnings | length > 0
+
+- name: Create the render directory
+  ansible.builtin.file:
+    path: "{{ render_dir }}"
+    state: directory
+    mode: "0700"
+  check_mode: false
+  changed_when: false
+
+- name: Write the rendered config
+  ansible.builtin.copy:
+    dest: "{{ render_dir }}/frr.conf"
+    mode: "0600"
+    content: "{{ frr_rendered.config }}"
+  no_log: true
+  diff: false
+  check_mode: false
+  changed_when: false
+
+- name: Copy the deploy tool next to it
+  ansible.builtin.copy:
+    src: "{{ role_path }}/files/bgp-auto-frr"
+    dest: "{{ render_dir }}/bgp-auto-frr"
+    mode: "0700"
+  check_mode: false
+  changed_when: false
+
+- name: Check the rendered config with vtysh and bgpd
+  ansible.builtin.command:
+    argv: "{{ [render_dir ~ '/bgp-auto-frr', 'validate', render_dir ~ '/frr.conf', '--bindir', frr_bin_dir, '--libdir', frr_lib_dir] + frr_bgpd_check_args | map('regex_replace', '^', '--bgpd-arg=') | list }}"
+  register: frr_valid
+  changed_when: false
+  check_mode: false
+
+- name: Notes from the check
+  ansible.builtin.debug:
+    msg: "{{ (frr_valid.stdout_lines | last | from_json).notes }}"
+  when: (frr_valid.stdout_lines | last | from_json).notes | length > 0

@@ -1,0 +1,14 @@
+---
+# bgp_daemon is what we are about to configure. routing_daemon_detected is what discovery found on the router,
+# when something set that fact. Configuring the daemon that is not running would do nothing at best.
+- name: Unknown routing daemon
+  ansible.builtin.fail:
+    msg: "{{ inventory_hostname }}: routing_daemon is {{ bgp_daemon }}, but it must be bird or frr. Nothing was changed."
+  when: bgp_daemon not in ['bird', 'frr']
+
+- name: The router runs another routing daemon than configured
+  ansible.builtin.fail:
+    msg: >-
+      {{ inventory_hostname }}: routing_daemon is {{ bgp_daemon }}, but discovery found {{ routing_daemon_detected }} on the router.
+      Nothing was changed. Correct routing_daemon (host variable or NetBox field) or the router.
+  when: routing_daemon_detected | default('', true) | string | length > 0 and routing_daemon_detected | string | lower != bgp_daemon

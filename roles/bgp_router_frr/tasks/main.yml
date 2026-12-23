@@ -1,0 +1,46 @@
+---
+# Per-router FRR deploy: install, render, validate, show what changes, apply, watch, confirm or put back.
+# The work on the router is done by files/bgp-auto-frr, which undoes itself without help from Ansible.
+- name: Load this router's model
+  ansible.builtin.set_fact:
+    bgp_node: "{{ hostvars['localhost'].bgp_model_data.nodes[inventory_hostname] }}"
+  no_log: true
+
+- name: Install FRR
+  ansible.builtin.include_tasks: install.yml
+  when: frr_install and not (bgp_validate_only | bool)
+
+- name: RPKI validator (the same Routinator setup as on BIRD routers)
+  ansible.builtin.include_role:
+    name: bgp_router
+    tasks_from: rpki.yml
+  when: >-
+    bgp_manage_rpki | default(true) | bool and bgp_node.rpki_validator
+    and not (bgp_validate_only | bool) and not ansible_check_mode
+
+- name: Private directory for the rendered config
+  ansible.builtin.tempfile:
+    state: directory
+    prefix: bgp-auto-frr.
+  register: frr_staging
+  check_mode: false
+  changed_when: false
+
+- name: Render, validate and apply
+  block:
+    - name: Render and validate
+      ansible.builtin.include_tasks: render.yml
+      vars:
+        render_node: "{{ bgp_node }}"
+        render_dir: "{{ frr_staging.path }}"
+
+    - name: Apply
+      ansible.builtin.include_tasks: apply.yml
+      when: not (bgp_validate_only | bool)
+  always:
+    - name: Remove the rendered config (it holds passwords)
+      ansible.builtin.file:
+        path: "{{ frr_staging.path }}"
+        state: absent
+      check_mode: false
+      changed_when: false

@@ -1,0 +1,916 @@
+#!/usr/bin/env python3
+"""Validate, apply and roll back an FRR config without resetting sessions that did not change.
+
+  bgp-auto-frr validate CONFIG          parse with `vtysh -C` and `bgpd -C`; touches nothing
+  bgp-auto-frr plan CONFIG              what would change on this router; touches nothing
+  bgp-auto-frr apply CONFIG             back up, apply, watch the sessions, keep it or put it back
+  bgp-auto-frr rollback [--backup DIR]  put a saved config back by hand (default: the newest)
+  bgp-auto-frr confirm RUN              tell a waiting `apply` that this router is still reachable
+  bgp-auto-frr await RUN                wait until that `apply` wants the confirmation or has finished
+  bgp-auto-frr rpki-check               re-check learned routes after the validator came up, and now and then
+  bgp-auto-frr daemons --need LIST      check (or --write) /etc/frr/daemons
+
+The last line on stdout is a JSON result. Exit codes: 0 fine, 2 refused or invalid (nothing was
+changed), 3 applied but put back, 4 the old config could not be put back completely.
+
+The apply runs entirely on the router and undoes itself, so it does not matter if the change cuts
+off whoever started it. /etc/frr/frr.conf is only written once the change is accepted: a reboot in
+the middle comes back with the old config.
+
+Passwords are never printed. Everything shown passes through Redactor.
+"""
+import argparse
+import fcntl
+import importlib.util
+import json
+import logging
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+TESTED_VERSIONS = ("8.4",)
+HIDDEN = "<hidden>"
+WORK = "bgp-auto-frr-work."
+# Box-level lines that are not ours: carried over from the running config as they are.
+KEEP = ("hostname ", "domainname ", "log ", "no log ", "service ", "no service ", "agentx", "username ", "password ",
+        "enable password ", "line vty", "debug ", "ip nht ", "ipv6 nht ", "zebra ", "allow-external-route-update")
+# Follows the kernel setting. Left alone on the router, and never written to disk: at boot it would undo sysctl.
+FORWARDING = ("no ip forwarding", "no ipv6 forwarding", "ip forwarding", "ipv6 forwarding")
+# FRR does not show these because they are its defaults, so frr-reload.py would add them on every run.
+UNSHOWN = ("bgp ebgp-requires-policy",)
+# May go without asking: policy objects and tuning have no effect without a session that uses them.
+POLICY = ("ip prefix-list ", "ipv6 prefix-list ", "bgp as-path ", "bgp community-list ", "bgp large-community-list ",
+          "bgp extcommunity-list ", "route-map ", "access-list ", "ipv6 access-list ", "rpki", "no route-map ")
+SECRETS = [re.compile(p) for p in (
+    r"(\bneighbor \S+ password )(.+)", r"(\bmessage-digest-key \d+ md5 )(\S+)", r"(\bauthentication-key )(\S+)",
+    r"(\bkey-string )(.+)", r"(\bauth(?:entication)? .*key (?:\S+ )?)(\S+)$", r"(\benable password (?:8 )?)(\S+)",
+    r"(^\s*(?:no )?password (?:8 )?)(\S+)", r"(\b(?:area|domain)-password (?:clear|md5) )(\S+)",
+    r"(\bisis password (?:clear|md5) )(\S+)", r"(\bip rip authentication string )(\S+)", r"(\btcp-md5 )(\S+)",
+    r"(\busername \S+ password )(.+)")]
+
+
+class Refused(Exception):
+    """Nothing was changed."""
+
+
+class Failed(Exception):
+    """Something went wrong after the first change."""
+
+
+class Redactor(object):
+    def __init__(self):
+        self.values = set()
+
+    def learn(self, text):
+        for line in text.splitlines():
+            for rx in SECRETS:
+                m = rx.search(line.rstrip())
+                if m and len(m.group(2)) > 3:
+                    self.values.add(m.group(2))
+
+    def __call__(self, text):
+        for v in sorted(self.values, key=len, reverse=True):
+            # frr-reload logs Python reprs, where quotes and backslashes are escaped
+            for form in {v, repr(v)[1:-1], v.replace("'", "\\'")}:
+                text = text.replace(form, HIDDEN)
+        out = []
+        for line in text.split("\n"):
+            for rx in SECRETS:
+                line = rx.sub(lambda m: m.group(1) + HIDDEN, line)
+            out.append(line)
+        return "\n".join(out)
+
+
+def write_private(path, text, mode=0o600):
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+class Router(object):
+    """Talks to FRR. Every path can be moved, so the tests run this very code against FRR in a namespace."""
+
+    def __init__(self, a):
+        self.a = a
+        self.redact = Redactor()
+        self.work = None
+        self.lib = None
+
+    # ---- plumbing
+    def __enter__(self):
+        # Changing runs work inside the state directory, so that the next one can clean up after a killed one.
+        where = self.a.state_dir if self.a.command in ("apply", "rollback") else None
+        if where:
+            os.makedirs(where, mode=0o750, exist_ok=True)
+        self.work = tempfile.mkdtemp(prefix=WORK, dir=where)  # 0700, holds passwords while it exists
+        write_private(os.path.join(self.work, "vtysh.conf"), "service integrated-vtysh-config\n")
+        return self
+
+    def __exit__(self, *exc):
+        shutil.rmtree(self.work, ignore_errors=True)
+
+    def vtysh_args(self):
+        out = [os.path.join(self.a.bindir, "vtysh"), "--config_dir", self.work]
+        return out + (["--vty_socket", self.a.vty_socket] if self.a.vty_socket else [])
+
+    def vtysh(self, *commands, **kw):
+        args = self.vtysh_args() + (["-d", kw["daemon"]] if kw.get("daemon") else [])
+        for c in commands:
+            args += ["-c", c]
+        p = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=120)
+        if p.returncode and kw.get("check", True):
+            raise Failed("vtysh failed: %s" % self.redact((p.stdout + p.stderr).strip()[-600:]))
+        return p.stdout
+
+    def json(self, command):
+        try:
+            return json.loads(self.vtysh(command, check=False) or "{}")
+        except ValueError:
+            return {}
+
+    def reload_lib(self):
+        """frr-reload.py's own parser, so that our idea of a difference is exactly its idea."""
+        if self.lib is None:
+            if not os.path.exists(self.a.reload_script):
+                raise Refused("%s is missing (package frr-pythontools)" % self.a.reload_script)
+            spec = importlib.util.spec_from_file_location("frr_reload", self.a.reload_script)
+            self.lib = importlib.util.module_from_spec(spec)
+            sys.dont_write_bytecode = True
+            import warnings
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                spec.loader.exec_module(self.lib)
+            self.lib.log = logging.getLogger("frr-reload-quiet")
+            self.lib.log.disabled = True
+        return self.lib
+
+    def handle(self):
+        return self.reload_lib().Vtysh(self.a.bindir, self.work, self.a.vty_socket, None)
+
+    def parse(self, text):
+        path = os.path.join(self.work, "parse.conf")
+        write_private(path, text)
+        cfg = self.reload_lib().Config(self.handle())
+        try:
+            cfg.load_from_file(path)
+        except Exception as e:
+            raise Refused("FRR cannot parse the config: %s" % self.redact(str(e)))
+        finally:
+            os.unlink(path)
+        return cfg
+
+    def running(self):
+        cfg = self.reload_lib().Config(self.handle())
+        cfg.load_from_show_running("")
+        return cfg
+
+    def running_text(self):
+        text = self.vtysh("show running-config no-header")
+        if "frr defaults" not in text and "frr version" not in text:
+            text = self.vtysh("show running-config")
+        lines = text.splitlines()
+        drop = ("Building configuration...", "Current configuration:")
+        return "\n".join(ln for ln in lines if ln.strip() not in drop).strip("\n") + "\n"
+
+    def difference(self, target, running=None):
+        add, rem = self.reload_lib().compare_context_objects(target, running or self.running())
+        return [x for x in add if x[1] != "!"], [x for x in rem if x[1] != "!"]
+
+    def show_difference(self, add, rem):
+        lib, out, last = self.reload_lib(), [], None
+        for sign, rows in (("-", rem), ("+", add)):
+            for keys, line in rows:
+                if len(keys) == 1 and line is None and keys[0].startswith("no "):
+                    out.append("- " + keys[0][3:])  # frr-reload adds "no ip prefix-list ..." instead of deleting it
+                    continue
+                head = lib.lines_to_config(keys, line, False)
+                if (sign, keys) != last and line:
+                    out += ["  " + h for h in head[:-1]]
+                last = (sign, keys)
+                out.append(sign + " " + head[-1])
+        return self.redact("\n".join(out))
+
+    # ---- validation
+    def validate(self, path):
+        text = open(path).read()
+        self.redact.learn(text)
+        p = subprocess.run(self.vtysh_args() + ["-C", "-f", path], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           universal_newlines=True)
+        if p.returncode or "%" in p.stdout:
+            raise Refused("vtysh -C rejects the config:\n" + self.redact(p.stdout.strip()[-1500:]))
+        return self.validate_bgpd(text)
+
+    def validate_bgpd(self, text):
+        """`bgpd -C` checks values that vtysh's grammar lets through. It exits 0 whatever it finds, and 8.4 crashes
+        on interface blocks, so it gets the parts that are its own and its output is what counts."""
+        notes, keep, on = [], [], False
+        for line in text.splitlines():
+            if not line.startswith((" ", "!")) and line != "exit":
+                on = line.startswith(("ip prefix-list", "ipv6 prefix-list", "bgp ", "route-map ", "router bgp"))
+            if on:
+                keep.append(line)
+        body = "\n".join(keep) + "\n"
+        path = os.path.join(self.work, "bgpd.conf")
+        write_private(path, body)
+        args = [os.path.join(self.a.libdir, "bgpd"), "-C", "-S", "-f", path, "--log", "stdout"] + self.a.bgpd_arg
+        rpki = "match rpki" in body
+
+        def dry(extra):
+            p = subprocess.run(args + extra, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
+            return p.returncode, p.stdout
+        code, out = dry(["-M", "rpki"] if rpki else [])
+        if rpki and "loader error" in out:
+            notes.append("the rpki module (package frr-rpki-rtrlib) is not installed here, so `match rpki` was only checked by vtysh")
+            write_private(path, "\n".join(ln for ln in keep if not ln.startswith(" match rpki")) + "\n")
+            code, out = dry([])
+        bad = [ln for ln in out.splitlines()
+               if re.search(r"No such command|on config line|^\s*%|Error occur|[Ii]nvalid|[Mm]alformed|not configured|signal \d+", ln)]
+        if code or bad:
+            raise Refused("bgpd -C rejects the config:\n" + self.redact("\n".join(bad or out.splitlines()[-10:])[-1500:]))
+        return notes
+
+    # ---- state of the router
+    def preflight(self, target):
+        try:
+            version = self.vtysh("show version")
+        except (Failed, OSError) as e:
+            raise Refused("FRR does not answer: %s" % e)
+        m = re.search(r"FRRouting (\d+\.\d+)\S*", version)
+        found = m.group(1) if m else "unknown"
+        if found not in TESTED_VERSIONS and not self.a.allow_untested_version:
+            raise Refused("this is FRR %s; bgp_auto was tested with %s only. Set frr_allow_untested_version to go on."
+                          % (found, ", ".join(TESTED_VERSIONS)))
+        tops = [k[0] for k in target.contexts]
+        need = {"zebra", "staticd", "bgpd"}
+        need |= {"ospfd"} if any(t == "router ospf" for t in tops) else set()
+        need |= {"ospf6d"} if any(t == "router ospf6" for t in tops) else set()
+        need |= {"bfdd"} if "bfd" in tops else set()
+        up = set()
+
+        def ready():  # they may still be starting
+            up.update(self.vtysh("show daemons", check=False).split())
+            return need <= up
+        if not wait_until(ready, 10):
+            raise Refused("FRR daemons that are needed but not running: %s" % ", ".join(sorted(need - up)))
+        if "rpki" in tops and "bgpd_rpki" not in self.vtysh("show modules"):
+            raise Refused("bgpd runs without its rpki module (`-M rpki` in bgpd_options), so invalid routes could not be rejected")
+        conf = os.path.join(self.a.confdir, "vtysh.conf")
+        if os.path.exists(conf) and re.search(r"^\s*no service integrated-vtysh-config", open(conf).read(), re.M):
+            raise Refused("%s turns off the integrated config; bgp_auto manages frr.conf only" % conf)
+        for keys in self.running().contexts:
+            if keys[0].startswith("frr defaults ") and keys[0] != "frr defaults traditional":
+                raise Refused("this router uses `%s`; bgp_auto renders for `frr defaults traditional`" % keys[0])
+        if "configuration is locked" in self.vtysh("configure", check=False):
+            raise Refused("someone else is in FRR's configuration mode")
+
+    def sessions(self):
+        """address -> {state, established (count), since, received}; the worst address family counts."""
+        out, now = {}, time.monotonic()
+        for af in self.json("show bgp summary json").values():
+            if not isinstance(af, dict):
+                continue
+            for addr, p in (af.get("peers") or {}).items():
+                cur = out.setdefault(addr, {"state": "Established", "established": 0, "since": 0, "received": 0})
+                if p.get("state") != "Established":
+                    cur["state"] = p.get("state") or "?"
+                cur["established"] = max(cur["established"], p.get("connectionsEstablished", 0))
+                cur["since"] = now - p.get("peerUptimeMsec", 0) / 1000.0
+                cur["received"] += p.get("pfxRcd", 0) or 0
+        return out
+
+    # ---- RPKI
+    def rpki_synced(self):
+        return not self.vtysh("show rpki cache-connection", check=False).startswith(("No connection", "%"))
+
+    def recheck_routes(self):
+        """Run every learned route through its filter again. Sessions stay up."""
+        for af in ("ipv4", "ipv6"):
+            self.vtysh("clear bgp %s unicast * soft in" % af, check=False)
+
+    def adjacencies(self):
+        out = set()
+        for rid, rows in (self.json("show ip ospf neighbor json").get("neighbors") or {}).items():
+            for n in rows:
+                state = str(n.get("nbrState") or n.get("state") or "")
+                if state.startswith("Full"):
+                    out.add(("ospf", str(n.get("ifaceName") or n.get("interfaceName") or "").split(":")[0], rid))
+        for n in self.json("show ipv6 ospf6 neighbor json").get("neighbors") or []:
+            if str(n.get("state", "")).startswith("Full"):
+                out.add(("ospf6", str(n.get("interfaceName") or ""), str(n.get("neighborId"))))
+        return out
+
+
+# ------------------------------------------------------------ reading a parsed config
+
+
+def bgp_contexts(cfg):
+    return sorted({k[0] for k in cfg.contexts if k[0].startswith("router bgp")})
+
+
+def neighbor_lines(cfg, inst):
+    """neighbor -> [(context keys, rest of the line)] in one BGP instance, peer-group definitions left out."""
+    out, groups = {}, set()
+    for keys, ctx in cfg.contexts.items():
+        if keys[0] != inst:
+            continue
+        for line in ctx.lines:
+            m = re.match(r"neighbor (\S+) (.*)$", line)
+            if not m:
+                continue
+            if m.group(2) == "peer-group":
+                groups.add(m.group(1))
+            out.setdefault(m.group(1), []).append((keys, m.group(2)))
+    return {n: rows for n, rows in out.items() if n not in groups}
+
+
+def neighbor_value(rows, word):
+    for _, rest in rows or []:
+        if rest.startswith(word + " "):
+            return rest[len(word) + 1:]
+    return None
+
+
+def session_label(inst, name, rows):
+    asn = neighbor_value(rows, "remote-as") or neighbor_value(rows, "interface remote-as")
+    desc, group = neighbor_value(rows, "description"), neighbor_value(rows, "peer-group")
+    return "%s%s%s%s%s" % (name, " AS" + asn if asn else "", " (%s)" % desc if desc else "",
+                           " in peer-group %s" % group if group else "", " under `%s`" % inst if " vrf " in inst or " view " in inst else "")
+
+
+class Plan(object):
+    """What going from the running config to the target means, in terms a person can judge."""
+
+    def __init__(self, router, text, known=(), last=""):
+        self.r = router
+        self.running = router.running()
+        self.running_text = router.running_text()
+        router.redact.learn(self.running_text)
+        router.redact.learn(text)
+        keep, self.command_log = [], False
+        for keys, ctx in self.running.contexts.items():
+            if keys[0].startswith("log commands"):
+                self.command_log = True  # would write every password to the log
+            elif keys[0].startswith("debug prefix-list") or keys[0].startswith(KEEP):
+                keep.append((keys[0], ctx.lines))
+        have = {ln.strip() for ln in text.splitlines()}
+        body = [ln for ln in text.splitlines()]
+        kept = []
+        for key, lines in keep:
+            if key not in have:
+                kept += [key] + ([" " + ln for ln in lines] + ["exit"] if lines or key == "line vty" else [])
+        forwarding = [k[0] for k in self.running.contexts if k[0] in FORWARDING]
+        self.disk = "\n".join(kept + body) + "\n"
+        self.reload = "\n".join(kept + forwarding + [ln for ln in body if ln.strip() not in UNSHOWN]) + "\n"
+        self.target = router.parse(self.reload)
+        self.known, self.last = set(known), router.parse(last) if last.strip() else None
+        self.add, self.rem = router.difference(self.target, self.running)
+        self.unmanaged_sessions, self.removed_sessions, self.regrouped, self.rekeyed = [], [], [], []
+        self.unmanaged_config = []
+        self._sessions()
+        self._config()
+
+    @property
+    def changed(self):
+        return bool(self.add or self.rem)
+
+    @property
+    def rpki_changed(self):
+        key = ("rpki",)
+        new = self.target.contexts.get(key)
+        return bool(new and new.lines) and set(new.lines) != set(getattr(self.running.contexts.get(key), "lines", []))
+
+    def _sessions(self):
+        for inst in bgp_contexts(self.running):
+            old, new = neighbor_lines(self.running, inst), neighbor_lines(self.target, inst)
+            for name, rows in sorted(old.items()):
+                if name in new:
+                    if neighbor_value(rows, "peer-group") and not neighbor_value(new[name], "peer-group"):
+                        self.regrouped.append((inst, name, session_label(inst, name, rows)))
+                    for word in ("remote-as", "local-as", "password", "update-source", "ebgp-multihop"):
+                        if neighbor_value(rows, word) != neighbor_value(new[name], word):
+                            self.rekeyed.append("%s (%s changes)" % (name, word))
+                    continue
+                self.removed_sessions.append((inst, name, session_label(inst, name, rows)))
+                if inst not in bgp_contexts(self.target) or name not in self.known:
+                    self.unmanaged_sessions.append(session_label(inst, name, rows))
+            for keys, ctx in self.running.contexts.items():
+                if keys[0] == inst:
+                    self.unmanaged_sessions += ["`%s`" % ln for ln in ctx.lines if ln.startswith("bgp listen range ")
+                                                and not self._in(self.target, keys, ln)]
+
+    @staticmethod
+    def _in(cfg, keys, line):
+        return cfg is not None and keys in cfg.contexts and (line is None or line in cfg.contexts[keys].dlines)
+
+    def _config(self):
+        """Anything else that would disappear and that an earlier bgp_auto run did not put there."""
+        out = []
+        for keys, ctx in self.running.contexts.items():
+            top = keys[0]
+            if top.startswith(POLICY + KEEP + ("frr version", "frr defaults", "log commands")) or top in FORWARDING:
+                continue
+            for line in [ln for ln in ctx.lines if ln != "exit-vrf"] or [None]:
+                if self._in(self.target, keys, line) or self._in(self.last, keys, line):
+                    continue
+                if line is None and len(keys) == 1 and any(k[0] == top for k in self.target.contexts):
+                    continue
+                if line and top.startswith("router bgp") and top in bgp_contexts(self.target):
+                    if line.startswith(("neighbor ", "bgp ", "no bgp ", "timers ", "maximum-paths ", "coalesce-time",
+                                        "update-delay ", "distance ", "exit")):
+                        continue
+                if line and (top, line.split(" ")[0]) in (("router ospf", "ospf"), ("router ospf", "log-adjacency-changes"),
+                                                          ("router ospf6", "ospf6"), ("router ospf6", "log-adjacency-changes")):
+                    continue
+                if line and top.startswith("interface ") and any(k[0] == top for k in self.target.contexts) and re.match(
+                        r"(ip ospf|ipv6 ospf6) (cost|dead-interval|hello-interval|network|passive|area|bfd|mtu-ignore|priority)", line):
+                    continue  # retuning an interface we manage
+                if top == "bfd" and len(keys) > 1 and keys[1].startswith("profile "):
+                    continue
+                if line is None and top == "bfd" and len(keys) == 1:
+                    continue
+                out.append(" / ".join(keys + ((line,) if line else ())))
+        self.unmanaged_config = [self.r.redact(x) for x in out]
+
+    def refuse_if_unsafe(self, a):
+        why = []
+        if not a.allow_unmanaged_removal:
+            if self.unmanaged_sessions:
+                why.append("These BGP sessions are on the router but not in NetBox, and applying would delete them:\n  "
+                           + "\n  ".join(self.r.redact(s) for s in self.unmanaged_sessions))
+            if self.unmanaged_config:
+                why.append("This other config was not written by bgp_auto, and applying would delete it:\n  "
+                           + "\n  ".join(self.unmanaged_config))
+            if why:
+                why.append("Add the sessions to NetBox (status offline if they should go), put other lines in "
+                           "frr_extra_config, or set allow_unmanaged_removal=true to delete everything named here.")
+        if self.regrouped and not a.allow_peer_group_conversion:
+            why.append("These sessions are in a peer-group now. bgp_auto writes them out one by one, and FRR resets a "
+                       "session that leaves its peer-group. Set frr_allow_peer_group_conversion=true to accept that:\n  "
+                       + "\n  ".join(self.r.redact(x[2]) for x in self.regrouped))
+        if why:
+            raise Refused("\n".join(why))
+
+    # ---- the first of the two steps
+    def groundwork(self):
+        """Commands to run before frr-reload.py, which deletes old objects before it moves sessions off them.
+
+        New policy objects are created next to the old ones, then each existing session is pointed at its new
+        policy in one command. Passwords and removed sessions are handled here too, because frr-reload.py would
+        put `no neighbor X password <secret>` on a command line where every local user can read it.
+        """
+        out = ["no log commands"] if self.command_log else []
+        have = {object_name(k[0]) for k in self.running.contexts} - {None}
+        for keys, ctx in self.target.contexts.items():
+            name = object_name(keys[0])
+            if name and name not in have:
+                out += [keys[0]] + [" " + ln for ln in ctx.lines]
+                if keys[0].startswith("route-map "):
+                    out.append("exit")
+        if self.rpki_changed:
+            # The `exit` is what makes FRR connect to the validator; frr-reload.py leaves it out.
+            out += ["rpki"] + [" " + ln for ln in self.target.contexts[("rpki",)].lines] + ["exit"]
+        for inst in bgp_contexts(self.running):
+            if inst not in bgp_contexts(self.target):
+                continue
+            old, new = neighbor_lines(self.running, inst), neighbor_lines(self.target, inst)
+            top, af, gone = [], {}, {n for i, n, _ in self.removed_sessions + self.regrouped if i == inst}
+            for name in new:
+                if name in old and neighbor_value(old[name], "remote-as") != neighbor_value(new[name], "remote-as"):
+                    gone.add(name)
+            for name in sorted(gone):
+                iface = any(rest.split(" ")[0] == "interface" for _, rest in old[name])
+                top.append("no neighbor %s%s" % (name, " interface" if iface else ""))
+            for name, rows in new.items():
+                if name not in old or name in gone:
+                    continue
+                for keys, rest in rows:
+                    if rest.startswith("route-map ") and (keys, rest) not in old[name]:
+                        af.setdefault(keys[1:], []).append("neighbor %s %s" % (name, rest))
+                was, now = neighbor_value(old[name], "password"), neighbor_value(rows, "password")
+                if was != now:
+                    top.append("neighbor %s password %s" % (name, now) if now else "no neighbor %s password" % name)
+            out.append(inst)
+            for sub, lines in af.items():
+                out += [" " + s for s in sub] + ["  " + ln for ln in lines] + ([" exit-address-family"] if sub else [])
+            # After the policies are attached: sessions without one stop exchanging routes here.
+            out += [" bgp ebgp-requires-policy"] + [" " + ln for ln in top] + ["exit"]
+        return "\n".join(out) + "\n"
+
+
+def object_name(top):
+    m = re.match(r"(ip prefix-list|ipv6 prefix-list|bgp as-path access-list|bgp (?:large-|ext)?community-list(?: standard| expanded)?|route-map) (\S+) ", top + " ")
+    return "%s %s" % (m.group(1), m.group(2)) if m else None
+
+
+# ------------------------------------------------------------ applying
+
+
+def load(router, plan):
+    """Bring the router to plan.target. Raises Failed when the result is not exactly that."""
+    path = os.path.join(router.work, "groundwork.conf")
+    write_private(path, plan.groundwork())
+    p = subprocess.run(router.vtysh_args() + ["-f", path], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
+    os.unlink(path)
+    if p.returncode:
+        raise Failed("FRR refused the first step:\n" + router.redact(p.stdout.strip()[-1500:]))
+    if plan.rpki_changed:
+        # New sessions should find a filled table: FRR does not go back to routes it accepted before that.
+        wait_until(router.rpki_synced, router.a.rpki_wait)
+    # frr-reload.py runs `write` unless it reloads <confdir>/frr.conf, so it gets a private confdir:
+    # /etc/frr/frr.conf must not change before the result is known to be good.
+    conf = os.path.join(router.work, "frr.conf")
+    write_private(conf, plan.reload)
+    args = [sys.executable, "-W", "ignore", router.a.reload_script, "--reload", "--stdout", "--bindir", router.a.bindir,
+            "--confdir", router.work, "--rundir", router.work]
+    args += ["--vty_socket", router.a.vty_socket] if router.a.vty_socket else []
+    p = subprocess.run(args + [conf], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
+    os.unlink(conf)
+    add, rem = router.difference(plan.target)
+    if add or rem:
+        raise Failed("the config did not load completely. Still different:\n%s\nfrr-reload.py said:\n%s" % (
+            router.show_difference(add, rem),
+            router.redact("\n".join(ln for ln in p.stdout.splitlines() if not re.search(r"\bINFO\b|^ ?['\[]", ln))[-1000:])))
+    if plan.rpki_changed:
+        router.vtysh("configure", "rpki", "exit")
+        router.recheck_routes()
+
+
+def wait_until(fn, seconds):
+    end = time.monotonic() + seconds
+    while not fn():
+        if time.monotonic() > end:
+            return False
+        time.sleep(0.5)
+    return True
+
+
+def watch(router, target, before, adj_before, wait, settle, log):
+    """Sessions and adjacencies that were up and are still configured must be up again, and stay up."""
+    names = set()
+    for inst in bgp_contexts(target):
+        names |= set(neighbor_lines(target, inst))
+    must = {n for n, s in before.items() if s["state"] == "Established" and n in names}
+    ospf = {k[0].split(" ", 1)[1] for k, c in target.contexts.items()
+            if k[0].startswith("interface ") and any("ospf" in ln for ln in c.lines)}
+    adj = {x for x in adj_before if x[1] in ospf}
+    start, good = time.monotonic(), None
+    steady = min(settle, 10)
+    log("watching %d session(s) and %d OSPF adjacency(ies) for %d to %d s" % (len(must), len(adj), settle, wait))
+    while True:
+        now, up, near = time.monotonic(), router.sessions(), router.adjacencies()
+        down = ["%s: %s" % (n, (up.get(n) or {}).get("state", "gone")) for n in sorted(must)
+                if (up.get(n) or {}).get("state") != "Established"]
+        down += ["%s on %s to %s" % x for x in sorted(adj - near)]
+        good = None if down else (good or now)
+        if good and now - start >= settle and now - good >= steady:
+            return up
+        if now - start >= wait and not good:
+            raise Failed("not up again within %d s:\n  %s" % (wait, "\n  ".join(down)))
+        if now - start >= wait + steady:
+            raise Failed("sessions keep going up and down")
+        time.sleep(1)
+
+
+class State(object):
+    """Backups, the last config we applied, and what a run is doing right now."""
+
+    def __init__(self, a):
+        self.a = a
+        self.last = os.path.join(a.state_dir, "frr-last-applied.conf")
+        self.status_path = os.path.join(a.state_dir, "frr-status.json")
+        self.run = None
+
+    def lock(self, mine):
+        os.makedirs(self.a.state_dir, mode=0o750, exist_ok=True)
+        os.makedirs(self.a.backup_dir, mode=0o700, exist_ok=True)
+        self.fd = open(os.path.join(self.a.state_dir, "frr.lock"), "w")
+        try:
+            fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise Refused("another bgp-auto-frr is running on this router")
+        for name in os.listdir(self.a.state_dir):
+            path = os.path.join(self.a.state_dir, name)
+            if name.startswith(WORK) and path != mine:
+                shutil.rmtree(path, ignore_errors=True)
+
+    def status(self):
+        try:
+            with open(self.status_path) as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            return {}
+
+    def set(self, state, **more):
+        write_private(self.status_path, json.dumps(dict(more, run=self.run, state=state), indent=1) + "\n")
+
+    def last_text(self):
+        try:
+            with open(self.last) as f:
+                return f.read()
+        except OSError:
+            return ""
+
+    def backup(self, running_text):
+        base = os.path.join(self.a.backup_dir, "frr-" + time.strftime("%Y%m%d-%H%M%S"))
+        path, n = base, 1
+        while os.path.exists(path):
+            path, n = "%s.%d" % (base, n), n + 1
+        os.makedirs(path, mode=0o700)
+        write_private(os.path.join(path, "running.conf"), running_text)
+        disk = os.path.join(self.a.confdir, "frr.conf")
+        if os.path.exists(disk):
+            shutil.copy2(disk, os.path.join(path, "frr.conf"))
+            os.chmod(os.path.join(path, "frr.conf"), 0o600)
+        for old in self.backups()[self.a.keep:]:
+            shutil.rmtree(old, ignore_errors=True)
+        return path
+
+    def backups(self):
+        d = self.a.backup_dir
+        found = [os.path.join(d, x) for x in os.listdir(d) if x.startswith("frr-")] if os.path.isdir(d) else []
+        return sorted((p for p in found if os.path.isfile(os.path.join(p, "running.conf"))),
+                      key=lambda p: (os.stat(p).st_mtime, p), reverse=True)
+
+
+def write_disk(a, text):
+    """Replace frr.conf, keeping FRR's ownership. True when it was different."""
+    path = os.path.join(a.confdir, "frr.conf")
+    old = open(path).read() if os.path.exists(path) else None
+    if old == text:
+        return False
+    own = os.stat(path if old is not None else a.confdir)
+    write_private(path, text, 0o640)
+    os.chown(path, own.st_uid, own.st_gid)
+    return True
+
+
+def put_back(router, saved, before, adj_before, log):
+    """Return to a saved running config. Returns what is still wrong ([] when all is well)."""
+    end = time.monotonic() + 60
+    while True:  # bgpd may be restarting if the change crashed it
+        try:
+            router.vtysh("show version")
+            router.vtysh("show running-config")
+            break
+        except (Failed, subprocess.TimeoutExpired):
+            if time.monotonic() > end:
+                return ["FRR does not answer"]
+            time.sleep(2)
+    for attempt in (1, 2):
+        try:
+            plan = Plan(router, saved)
+            load(router, plan)
+            break
+        except (Failed, Refused, subprocess.TimeoutExpired) as e:
+            log("putting the old config back, attempt %d: %s" % (attempt, e))
+            if attempt == 2:
+                return [str(e)]
+    try:
+        watch(router, plan.target, before, adj_before, router.a.wait, min(router.a.settle, 10), log)
+    except Failed as e:
+        return ["the old config is back, but: %s" % e]
+    return []
+
+
+def cmd_apply(router, a, log, check=False):
+    state = State(a)
+    text = open(a.config).read()
+    if not check:
+        state.lock(router.work)
+        was = state.status()
+        if was.get("state") in ("applying", "watching", "awaiting-confirm"):
+            raise Refused("the previous run (%s) was cut off in the middle. Look at the router, then run "
+                          "`bgp-auto-frr rollback --backup %s`." % (was.get("run"), was.get("backup")))
+    notes = router.validate(a.config)
+    router.preflight(router.parse(text))
+    plan = Plan(router, text, a.known, state.last_text())
+    shown = router.show_difference(plan.add, plan.rem)
+    before, adj = router.sessions(), router.adjacencies()
+    result = {"changed": plan.changed, "diff": shown, "notes": notes, "removes": [router.redact(x[2]) for x in plan.removed_sessions],
+              "resets": plan.rekeyed + [x[1] + " (leaves its peer-group)" for x in plan.regrouped]}
+    if shown:
+        log("changes:\n" + shown)
+    plan.refuse_if_unsafe(a)
+    if check:
+        return dict(result, state="planned")
+    if not plan.changed:
+        result["changed"] = write_disk(a, plan.disk)
+        write_private(state.last, plan.reload)
+        return dict(result, state="unchanged", down=sorted(n for n, s in before.items() if s["state"] != "Established"))
+
+    state.run = a.run or time.strftime("%Y%m%d-%H%M%S")
+    backup = state.backup(plan.running_text)
+    result["backup"] = backup
+    state.set("applying", backup=backup)
+
+    def stop(signum, frame):
+        raise Failed("stopped by signal %d" % signum)
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    try:
+        load(router, plan)
+        state.set("watching", backup=backup)
+        after = watch(router, plan.target, before, adj, a.wait, a.settle, log)
+        if a.confirm_wait:
+            state.set("awaiting-confirm", backup=backup)
+            end = time.monotonic() + a.confirm_wait
+            path = os.path.join(a.state_dir, "frr-confirm")
+            while not (os.path.exists(path) and open(path).read().strip() == state.run):
+                if time.monotonic() > end:
+                    raise Failed("nobody confirmed within %d s, so this router may have become unreachable" % a.confirm_wait)
+                time.sleep(0.5)
+            os.unlink(path)
+        write_disk(a, plan.disk)
+        write_private(state.last, plan.reload)
+    except Exception as e:  # whatever it was, the old config goes back
+        for s in (signal.SIGTERM, signal.SIGINT):
+            signal.signal(s, signal.SIG_IGN)
+        log("FAILED: %s\nputting the previous config back" % router.redact(str(e)))
+        wrong = put_back(router, plan.running_text, before, adj, log)
+        saved = os.path.join(backup, "frr.conf")
+        if os.path.exists(saved):
+            write_disk(a, open(saved).read())
+        result.update(state="rollback-failed" if wrong else "rolled-back", error=router.redact(str(e)),
+                      still_wrong=[router.redact(w) for w in wrong])
+        state.set(result["state"], backup=backup, error=result["error"])
+        return result
+    result.update(
+        state="applied",
+        # a session that was deleted and made anew starts counting at 1 again, so its age matters too
+        reset=sorted(n for n, was in before.items() if n in after and was["state"] == "Established" and (
+            after[n]["established"] != was["established"] or after[n]["since"] > was["since"] + 2)),
+        down=sorted(n for n, s in after.items() if s["state"] != "Established"),
+        received={n: [before.get(n, {}).get("received", 0), s["received"]] for n, s in sorted(after.items())})
+    state.set("applied", backup=backup)
+    return result
+
+
+def cmd_rollback(router, a, log):
+    state = State(a)
+    state.lock(router.work)
+    path = a.backup or next(iter(state.backups()), None)
+    if not path or not os.path.isfile(os.path.join(path, "running.conf")):
+        raise Refused("no backup found in %s" % (path or a.backup_dir))
+    log("putting back %s" % path)
+    wrong = put_back(router, open(os.path.join(path, "running.conf")).read(), {}, set(), log)
+    saved = os.path.join(path, "frr.conf")
+    if os.path.exists(saved):
+        write_disk(a, open(saved).read())
+    out = {"changed": True, "state": "rollback-failed" if wrong else "restored", "backup": path, "still_wrong": wrong}
+    state.set(out["state"], backup=path)
+    return out
+
+
+def cmd_rpki_check(router, a):
+    """Make FRR 8.4 look at routes again that it judged with old RPKI data.
+
+    When a route turns invalid FRR notices by itself. It does not notice two other cases, and BIRD does:
+      * ROAs that arrive after the routes, as after every start: invalid routes were accepted as unknown and stay.
+      * A rejected route whose ROA is corrected stays rejected.
+    A timer runs this every minute. It acts once when the validator has connected since the last look, and
+    otherwise every --recheck seconds. Only filters are run again; sessions stay up."""
+    m = re.search(r"pid: (\d+)", router.vtysh("show modules", daemon="bgpd"))
+    now = {"bgpd": m.group(1) if m else "", "synced": router.rpki_synced()}
+    path = os.path.join(a.state_dir, "frr-rpki.json")
+    try:
+        with open(path) as f:
+            was = json.load(f)
+    except (OSError, ValueError):
+        was = {}
+    last = was.pop("checked", 0)
+    again = now["synced"] and (was != now or not 0 <= time.time() - last < a.recheck)
+    if again:
+        router.recheck_routes()
+        last = int(time.time())
+    if again or was != now:
+        write_private(path, json.dumps(dict(now, checked=last)) + "\n")
+    return dict(now, state="rpki", changed=again)
+
+
+def cmd_await(a):
+    def read(name):
+        try:
+            with open(os.path.join(a.state_dir, name)) as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            return {}
+    end = time.monotonic() + a.wait
+    while time.monotonic() < end:
+        for name in ("frr-result.json", "frr-status.json"):
+            d = read(name)
+            if d.get("run") == a.config and (name == "frr-result.json" or (d.get("state") == "awaiting-confirm" and not a.final)):
+                return d
+        time.sleep(0.5)
+    raise Refused("no answer from run %s within %d s" % (a.config, a.wait))
+
+
+def cmd_daemons(a):
+    """/etc/frr/daemons decides what runs. Changing it needs an FRR restart, which drops every session."""
+    path = os.path.join(a.confdir, "daemons")
+    text = open(path).read()
+    need, todo, new = [d for d in a.need.split(",") if d], [], text
+    on = set(re.findall(r"^(\w+)=yes", text, re.M))
+    for d in need:
+        if d not in on:
+            todo.append("%s=yes" % d)
+            new, n = re.subn(r"^%s=.*$" % d, d + "=yes", new, flags=re.M)
+            new += "" if n else "%s=yes\n" % d
+    if a.rpki:
+        m = re.search(r"^bgpd_options=(.*)$", new, re.M)
+        if not m or not re.search(r"-M\s*\"?rpki", m.group(1)):
+            todo.append("bgpd_options: -M rpki")
+            if m:
+                body = m.group(1).strip().strip("\"'").strip()
+                new = new[:m.start()] + 'bgpd_options="%s -M rpki"' % body + new[m.end():]
+            else:
+                new += 'bgpd_options="-A 127.0.0.1 -M rpki"\n'
+    routing = on - {"zebra", "staticd", "watchfrr"}
+    if a.write and todo:
+        own = os.stat(path)
+        write_private(path, new, 0o640)
+        os.chown(path, own.st_uid, own.st_gid)
+    return {"state": "daemons", "changed": bool(todo), "todo": todo, "disruptive": bool(todo and routing), "running": sorted(routing)}
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("command", choices=["validate", "plan", "apply", "rollback", "confirm", "await", "rpki-check", "daemons"])
+    ap.add_argument("config", nargs="?", help="rendered config (or the run name for confirm)")
+    ap.add_argument("--confdir", default="/etc/frr")
+    ap.add_argument("--vty-socket", default=None, help="directory of FRR's vty sockets, when it is not the default")
+    ap.add_argument("--bindir", default="/usr/bin")
+    ap.add_argument("--libdir", default="/usr/lib/frr")
+    ap.add_argument("--reload-script", default="/usr/lib/frr/frr-reload.py")
+    ap.add_argument("--state-dir", default="/var/lib/bgp-auto")
+    ap.add_argument("--backup-dir", default="/var/backups/bgp-auto")
+    ap.add_argument("--backup", help="rollback: the backup directory to use")
+    ap.add_argument("--keep", type=int, default=10)
+    ap.add_argument("--wait", type=int, default=120, help="seconds sessions get to come back")
+    ap.add_argument("--settle", type=int, default=45, help="seconds to watch even when all looks fine")
+    ap.add_argument("--rpki-wait", type=int, default=20, help="seconds a newly configured validator gets to deliver its ROAs")
+    ap.add_argument("--recheck", type=int, default=3600, help="rpki-check: seconds between routine re-checks")
+    ap.add_argument("--confirm-wait", type=int, default=0, help="also wait this long for `confirm`, else put it back")
+    ap.add_argument("--run", default="")
+    ap.add_argument("--final", action="store_true", help="await: only the end of the run counts")
+    ap.add_argument("--known", action="append", default=[], help="neighbor NetBox knows but has disabled; may be removed")
+    ap.add_argument("--allow-unmanaged-removal", action="store_true")
+    ap.add_argument("--allow-peer-group-conversion", action="store_true")
+    ap.add_argument("--allow-untested-version", action="store_true")
+    ap.add_argument("--bgpd-arg", action="append", default=[], help="extra argument for bgpd -C, e.g. --moduledir=DIR")
+    ap.add_argument("--need", default="bgpd")
+    ap.add_argument("--rpki", action="store_true")
+    ap.add_argument("--write", action="store_true")
+    a = ap.parse_args(argv)
+
+    def log(msg):
+        sys.stderr.write(msg + "\n")
+        sys.stderr.flush()
+    if a.command in ("validate", "plan", "apply", "confirm", "await") and not a.config:
+        ap.error("%s needs an argument" % a.command)
+    if a.command == "apply" and a.wait < a.settle:
+        ap.error("--wait must not be shorter than --settle")
+    code, out = 0, {}
+    try:
+        if a.command == "confirm":
+            write_private(os.path.join(a.state_dir, "frr-confirm"), a.config + "\n")
+            out = {"state": "confirmed", "changed": False}
+        elif a.command == "await":
+            out = cmd_await(a)
+        elif a.command == "daemons":
+            out = cmd_daemons(a)
+        else:
+            with Router(a) as router:
+                if a.command == "validate":
+                    out = {"state": "valid", "changed": False, "notes": router.validate(a.config)}
+                elif a.command == "rpki-check":
+                    out = cmd_rpki_check(router, a)
+                elif a.command == "rollback":
+                    out = cmd_rollback(router, a, log)
+                else:
+                    out = cmd_apply(router, a, log, check=a.command == "plan")
+        code = {"rolled-back": 3, "rollback-failed": 4}.get(out.get("state"), 0) if a.command in ("apply", "rollback") else 0
+    except Refused as e:
+        out, code = {"state": "refused", "changed": False, "error": str(e)}, 2
+        log("REFUSED, nothing was changed: %s" % e)
+    except (Failed, OSError, subprocess.SubprocessError) as e:  # before the first change; later ones are handled in cmd_apply
+        out, code = {"state": "failed", "changed": False, "error": str(e)}, 2
+        log("FAILED, nothing was changed: %s" % e)
+    if a.command == "apply" and a.run:
+        write_private(os.path.join(a.state_dir, "frr-result.json"), json.dumps(dict(out, run=a.run)) + "\n")
+    print(json.dumps(out))
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())
