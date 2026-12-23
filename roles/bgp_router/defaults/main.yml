@@ -26,6 +26,15 @@ bird_tier1_asns: [174, 209, 701, 1239, 1299, 2914, 3257, 3320, 3356, 3491, 5511,
 gre_ifname_prefix: "gre-"
 mesh_ifname_prefix: "grm-"
 
+# Sessions on the router that were made by hand and that this deploy would remove or break:
+#   refuse  stop before anything is changed (default)
+#   warn    say so and carry on, which removes them
+#   ignore  do not look
+# Adopt them into NetBox with playbooks/discover.yml and playbooks/adopt.yml (docs/DISCOVERY.md), or
+# list the peer addresses (or protocol names) that really may go.
+bgp_handmade_sessions: refuse
+bgp_accept_session_removal: []
+
 # RPKI validator on transit routers (Routinator). IX routers use their hub's validator.
 bgp_manage_rpki: true
 rpki_routinator_repo_key: https://packages.nlnetlabs.nl/aptkey.asc

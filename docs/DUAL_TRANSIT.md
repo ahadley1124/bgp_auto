@@ -106,6 +106,9 @@ copy, `birdc configure check`, `configure timeout`, wait for the expected sessio
 iBGP to already-deployed routers), `configure confirm`. If anything fails the previous config is restored
 and the rollout stops before the next router. A run with no NetBox change does not reconfigure BIRD.
 
+If the router has sessions somebody made by hand that NetBox does not know, the deploy stops before changing anything.
+See [DISCOVERY.md](DISCOVERY.md) for adopting them.
+
 ## Before the first run
 
 1. `scripts/netbox_bootstrap.py` creates the roles, tag and custom fields (`netbox/schema.json`).

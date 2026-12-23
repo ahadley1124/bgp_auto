@@ -88,7 +88,7 @@ class AnsibleFlow(unittest.TestCase):
     def test_3_unhealthy_stage_rolls_back_and_stops(self):
         live = os.path.join(self.tmp, "nl-transit", "etc-bird")
         old = digest(live)
-        req = urllib.request.Request(self.url + "/api/plugins/bgp/session/4/", method="PATCH",
+        req = urllib.request.Request(self.url + "/api/plugins/routing/bgp/peer/4/", method="PATCH",
               data=json.dumps({"custom_fields": {"max_prefix": 1234567}}).encode(),
               headers={"Authorization": "Token testtoken", "Content-Type": "application/json"})
         urllib.request.urlopen(req).read()

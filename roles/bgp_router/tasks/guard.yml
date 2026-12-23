@@ -1,0 +1,40 @@
+---
+# Compares the sessions BIRD has now (running, and in the config on disk) with the staged config.
+# Read-only on the router. Needs only python3 there.
+- name: Pack the discovery package
+  ansible.builtin.include_role:
+    name: router_discovery
+    tasks_from: build.yml
+
+- name: Look for hand-made sessions
+  ansible.builtin.script:
+    cmd: >-
+      {{ (discovery_out_dir | default(playbook_dir ~ '/../.cache/discovery')) | realpath }}/discovery.pyz guard
+      --config {{ (bird_conf_dir ~ '/bird.conf') | quote }}
+      --staged {{ (bird_staging_dir ~ '/bird.conf') | quote }}
+      --manifest {{ (bgp_auto_dir ~ '/managed-sessions.json') | quote }}
+      --tool {{ ('birdc=' ~ birdc_bin) | quote }}
+      {{ '' if bird_active.stdout == 'active' else '--not-running' }}
+      {{ ('--accept ' ~ (bgp_accept_session_removal | join(',') | quote)) if bgp_accept_session_removal else '' }}
+    executable: "{{ discovery_python | default('python3') }}"
+  register: bgp_guard
+  changed_when: false
+  failed_when: bgp_guard.rc not in [0, 2]
+
+- name: Warnings about the running config
+  ansible.builtin.debug:
+    msg: "{{ (bgp_guard.stdout | from_json).warnings }}"
+  when: (bgp_guard.stdout | from_json).warnings | length > 0
+
+- name: Hand-made sessions that will be lost
+  ansible.builtin.debug:
+    msg: "{{ ['WARNING, going ahead because bgp_handmade_sessions is warn:'] + ((bgp_guard.stdout | from_json).blocked | map(attribute='reason') | list) }}"
+  when: bgp_guard.rc == 2 and bgp_handmade_sessions == 'warn'
+
+- name: Refuse to remove hand-made sessions
+  ansible.builtin.fail:
+    msg: >-
+      {{ [inventory_hostname ~ ': nothing was changed, because this deploy would remove or break hand-made sessions:']
+         + ((bgp_guard.stdout | from_json).blocked | map(attribute='reason') | list)
+         + ['Adopt them (playbooks/discover.yml, then playbooks/adopt.yml), or list them in bgp_accept_session_removal.'] }}
+  when: bgp_guard.rc == 2 and bgp_handmade_sessions != 'warn'

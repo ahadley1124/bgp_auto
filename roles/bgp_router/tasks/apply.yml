@@ -49,6 +49,14 @@
   failed_when: false
   check_mode: false
 
+# A session somebody made by hand must not vanish because NetBox does not know it.
+- name: Check for hand-made sessions this config would remove
+  ansible.builtin.include_tasks: guard.yml
+  when:
+    - config_diff.rc != 0
+    - not ansible_check_mode
+    - bgp_handmade_sessions != 'ignore'
+
 - name: Apply the new configuration
   when:
     - config_diff.rc != 0
@@ -142,3 +150,13 @@
   when:
     - config_diff.rc == 0
     - not ansible_check_mode
+
+- name: Remember which sessions are ours, for the next hand-made check
+  ansible.builtin.copy:
+    dest: "{{ bgp_auto_dir }}/managed-sessions.json"
+    mode: "0640"
+    content: >-
+      {{ {'peers': (bgp_node.sessions | map(attribute='remote_address') | list)
+                   + (bgp_node.ibgp | map(attribute='lo4') | list)
+                   + (bgp_node.ibgp | map(attribute='lo6') | select | list)} | to_nice_json }}
+  when: not ansible_check_mode

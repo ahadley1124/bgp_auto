@@ -1,12 +1,29 @@
 #!/usr/bin/env python3
 """Fake birdc for the Ansible integration test. Invoked through a symlink named birdc-<host>.
-Logs every call to $BGPTEST_ROOT/birdc.log and answers `show protocols` from the host's expected.json."""
-import json, os, sys, time
+Logs every call to $BGPTEST_ROOT/birdc.log and answers `show protocols` from the host's expected.json.
+`birdc -r show protocols all` (the hand-made session check) answers from the host's live config, plus
+$BGPTEST_ROOT/HANDMADE_<host> ("name address as" per line) for sessions made by hand."""
+import json, os, re, sys, time
 root = os.environ["BGPTEST_ROOT"]
 host = os.path.basename(sys.argv[0]).split("birdc-", 1)[-1]
 args = sys.argv[1:]
 with open(os.path.join(root, "birdc.log"), "a") as f:
     f.write("%s %s %s\n" % (time.time(), host, " ".join(args)))
+if args[:1] == ["-r"]:
+    if args[1:] != ["show", "protocols", "all"]:
+        sys.exit("Access denied")
+    rows, gen = [], os.path.join(root, host, "etc-bird", "generated")
+    for name in sorted(os.listdir(gen)) if os.path.isdir(gen) else []:
+        text = open(os.path.join(gen, name)).read()
+        rows += re.findall(r"^protocol bgp (\S+) \{.*?neighbor (\S+) as (\w+);", text, re.S | re.M)
+    if os.path.exists(os.path.join(root, "HANDMADE_" + host)):
+        rows += [l.split() for l in open(os.path.join(root, "HANDMADE_" + host))]
+    print("BIRD 3.0 ready.\nAccess restricted\nName       Proto      Table      State  Since         Info")
+    for name, peer, asn in rows:
+        print("%s BGP        ---        up     2026-10-27 12:00:00  Established   \n  BGP state:          Established\n"
+              "    Neighbor address: %s\n    Neighbor AS:      %s\n    Local AS:         17290\n"
+              % (name, peer, asn.replace("OWN_AS", "17290")))
+    sys.exit(0)
 if args[:2] == ["show", "protocols"]:
     names = json.load(open(os.path.join(root, host, "bgp-auto", "expected.json")))["protocols"]
     print("BIRD 3.0 ready.\nName       Proto      Table      State  Since         Info")
