@@ -3,6 +3,7 @@
   ansible.builtin.set_fact:
     frr_tool_args: >-
       {{ ['--bindir', frr_bin_dir, '--libdir', frr_lib_dir, '--confdir', frr_conf_dir, '--reload-script', frr_reload_script,
+          '--frr-root', frr_root, '--max-route-loss', frr_max_route_loss_percent | string,
           '--state-dir', bgp_state_dir, '--backup-dir', frr_backup_dir, '--keep', frr_backup_keep | string,
           '--wait', frr_health_wait | string, '--settle', frr_health_settle | string]
          + (['--vty-socket', frr_vty_socket] if frr_vty_socket else [])
@@ -145,7 +146,7 @@
 
     - name: Sessions after the change
       ansible.builtin.debug:
-        msg: "{{ {'state': frr_result.state, 'reset by this change': frr_result.reset | default([]), 'not up (were not up before either)': frr_result.down | default([]), 'routes received before and after': frr_result.received | default({})} }}"
+        msg: "{{ {'state': frr_result.state, 'reset by this change': frr_result.reset | default([]), 'was down, still down (not checked)': frr_result.still_down | default([]), 'new, not up yet': frr_result.new_not_up | default([]), 'came up': frr_result.came_up | default([]), 'WARNING, up but without any route': frr_result.up_without_routes | default([]), 'routes received before and after': frr_result.received | default({})} }}"
 
 # FRR does not re-check routes it accepted before the validator was connected. See rpki-check in bgp-auto-frr.
 - name: Re-check routes when the RPKI validator comes up

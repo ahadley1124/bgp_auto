@@ -17,6 +17,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -26,7 +27,15 @@ sys.path.insert(0, os.path.join(ROOT, "filter_plugins"))
 import bgp_auto as b  # noqa: E402
 import bgp_auto_frr as bf  # noqa: E402
 
-FRR = "/usr/lib/frr"
+# FRR_TEST_ROOT: a file system tree with another FRR in it (a Debian root with Proxmox's packages, say). Its programs
+# run chrooted, through small wrappers, on files that have the same path inside and outside.
+CHROOT = os.environ.get("FRR_TEST_ROOT", "").rstrip("/")
+LIB = "/usr/lib/frr"
+VERSION = re.search(r"version (\d+(?:\.\d+)+)", subprocess.run(
+    (["chroot", CHROOT] if CHROOT else []) + [LIB + "/bgpd", "--version"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+    universal_newlines=True).stdout).group(1) if os.path.exists(CHROOT + LIB + "/bgpd") else None
+MGMTD = os.path.exists(CHROOT + LIB + "/mgmtd")
+IPV6 = os.path.exists("/proc/net/if_inet6")
 DUT_LAN = "203.0.113.10"
 TOOL = os.path.join(ROOT, "roles", "bgp_router_frr", "files", "bgp-auto-frr")
 # Obviously fake, and unusual enough to search for in every output and log.
@@ -126,6 +135,36 @@ def netbox(sessions=SESSIONS, **device_fields):
             "prefix_lists": pls, "prefix_list_entries": entries, "tagged_prefixes": [],
             "anycast_prefixes": [{"prefix": "45.200.2.0/24", "status": {"value": "active"}},
                                  {"prefix": "2602:fa86:ff8::/46", "status": {"value": "active"}}]}
+
+
+def make_tmp():
+    """A work directory with one path for this process and for programs in CHROOT, and wrappers for those in <tmp>/bin."""
+    tmp = tempfile.mkdtemp(prefix="bgpfrr-", dir=CHROOT + "/tmp" if CHROOT else None)
+    os.chmod(tmp, 0o755)
+    if CHROOT:
+        link = "/tmp/" + os.path.basename(tmp)
+        os.symlink(tmp, link)
+        tmp = link
+    os.makedirs(tmp + "/bin")
+    os.makedirs(tmp + "/scratch")
+    if CHROOT:
+        for d in ("mgmtd", "zebra", "staticd", "bgpd", "ospfd", "ospf6d", "bfdd"):
+            write(tmp + "/bin/" + d, '#!/bin/sh\nexec chroot %s %s/%s "$@"\n' % (CHROOT, LIB, d), 0o755)
+        write(tmp + "/bin/vtysh", '#!/bin/sh\nexec chroot %s /usr/bin/vtysh "$@"\n' % CHROOT, 0o755)
+        shutil.copy(CHROOT + LIB + "/frr-reload.py", tmp + "/bin/frr-reload.py")
+    return tmp
+
+
+def drop_tmp(tmp):
+    real = os.path.realpath(tmp)
+    if real != tmp:
+        os.unlink(tmp)
+    shutil.rmtree(real, ignore_errors=True)
+
+
+def paths(tmp):
+    """(directory of vtysh, directory of the daemons, frr-reload.py)"""
+    return (tmp + "/bin", tmp + "/bin", tmp + "/bin/frr-reload.py") if CHROOT else ("/usr/bin", LIB, LIB + "/frr-reload.py")
 
 
 def build(raw, policy=None):
@@ -255,6 +294,7 @@ class Island(object):
         os.chmod(self.tmp, 0o755)
         self.model = build(raw)
         self.rpki_dir = os.environ.get("FRR_TEST_RPKI_DIR")  # directory with FRR's modules including bgpd_rpki.so
+        self.bindir, self.libdir, self.reload_script = paths(tmp)
 
     # ---- low level
     def ns(self, node, *cmd, **kw):
@@ -387,31 +427,42 @@ protocol bgp dut { local %s as %d; neighbor %s as %d; multihop 2; strict bind on
         self.run, self.etc = self.path("run"), self.path("etc")
         for d in (self.run, self.etc):
             os.makedirs(d, exist_ok=True)
-            shutil.chown(d, "frr", "frr")
+            os.chown(d, *self.owner())
         write(os.path.join(self.etc, "vtysh.conf"), "service integrated-vtysh-config\n", 0o644)
         write(os.path.join(self.etc, "frr.conf"), conf or "frr defaults traditional\n", 0o640)
-        shutil.chown(os.path.join(self.etc, "frr.conf"), "frr", "frr")
-        for d in daemons:
+        os.chown(os.path.join(self.etc, "frr.conf"), *self.owner())
+        for d in (("mgmtd",) if MGMTD else ()) + tuple(daemons):
             self.start_daemon(d)
         if conf:
-            sh("vtysh", "--vty_socket", self.run, "--config_dir", self.etc, "-f", os.path.join(self.etc, "frr.conf"))
+            self.vtysh_file(os.path.join(self.etc, "frr.conf"))
+
+    @staticmethod
+    def owner():
+        m = re.search(r"(?m)^frr:[^:]*:(\d+):(\d+):", read(CHROOT + "/etc/passwd"))
+        return int(m.group(1)), int(m.group(2))
 
     def start_daemon(self, d):
         extra = {"zebra": [], "bgpd": ["-M", "rpki"] if self.rpki_dir is None else ["--moduledir", self.rpki_dir, "-M", "rpki"]}.get(d, [])
-        self.spawn("dut", os.path.join(FRR, d), "--vty_socket", self.run, "-i", os.path.join(self.run, d + ".pid"), "-z",
-                   os.path.join(self.run, "zserv.api"), "-A", "127.0.0.1", "--log", "file:" + os.path.join(self.run, d + ".log"),
-                   "--log-level", "debug", *extra)
+        # mgmtd and bfdd have sockets in FRR's own run directory whatever the options say. In a mount namespace that is
+        # this island's directory, so several islands (and a real FRR) can live side by side.
+        there = os.path.realpath(CHROOT + "/run/frr")
+        if not os.path.isdir(there):
+            os.makedirs(there)
+        self.spawn("dut", "unshare", "--mount", "sh", "-c", 'mount --bind "$1" "$2"; shift 2; exec "$@"', "sh", os.path.realpath(self.run), there,
+                   os.path.join(self.libdir, d), "--vty_socket", self.run, "-i", os.path.join(self.run, d + ".pid"),
+                   *([] if d == "mgmtd" else ["-z", os.path.join(self.run, "zserv.api")]), "-A", "127.0.0.1",
+                   "--log", "file:" + os.path.join(self.run, d + ".log"), "--log-level", "debug", *extra)
         if not wait_for(lambda: os.path.exists(os.path.join(self.run, d + ".vty")), 15):
             raise RuntimeError("%s did not start" % d)
 
     def vtysh(self, *cmds, **kw):
-        args = ["vtysh", "--vty_socket", self.run, "--config_dir", self.etc]
+        args = [self.bindir + "/vtysh", "--vty_socket", self.run, "--config_dir", self.etc]
         for c in cmds:
             args += ["-c", c]
         return sh(*args, **kw)
 
     def vtysh_file(self, path):
-        return sh("vtysh", "--vty_socket", self.run, "--config_dir", self.etc, "-f", path)
+        return sh(self.bindir + "/vtysh", "--vty_socket", self.run, "--config_dir", self.etc, "-f", path)
 
     def vj(self, cmd):
         try:
@@ -420,18 +471,22 @@ protocol bgp dut { local %s as %d; neighbor %s as %d; multihop 2; strict bind on
             return {}
 
     def tool_args(self):
-        out = ["--vty-socket", self.run, "--confdir", self.etc, "--state-dir", self.path("state"), "--backup-dir", self.path("backup")]
+        out = ["--vty-socket", self.run, "--confdir", self.etc, "--state-dir", self.path("state"), "--backup-dir", self.path("backup"),
+               "--bindir", self.bindir, "--libdir", self.libdir, "--reload-script", self.reload_script, "--frr-root", CHROOT or "/"]
         return out + (["--bgpd-arg=--moduledir=" + self.rpki_dir] if self.rpki_dir else [])
+
+    def env(self):
+        return dict(os.environ, TMPDIR=os.path.dirname(self.tmp) + "/scratch")  # visible inside CHROOT as well
 
     def tool(self, *args):
         """(exit code, JSON result, everything it printed)"""
         p = subprocess.run([sys.executable, TOOL] + list(args) + self.tool_args(), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                           universal_newlines=True)
+                           universal_newlines=True, env=self.env())
         lines = p.stdout.strip().splitlines()
         return p.returncode, json.loads(lines[-1]) if lines else {}, p.stdout + p.stderr
 
     def render(self, raw=None, **opts):
-        r = bf.frr_render(build(raw or self.raw)["nodes"]["dut"], IRR, opts)
+        r = bf.frr_render(build(raw or self.raw)["nodes"]["dut"], IRR, dict(opts, frr_version=VERSION))
         if r["errors"]:
             raise RuntimeError(r["errors"])
         path = self.path("new.conf")

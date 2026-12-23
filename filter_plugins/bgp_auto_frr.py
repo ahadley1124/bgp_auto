@@ -54,6 +54,7 @@ DEFAULTS = {
     "mgmt_ifname": "mgmt0",
     "extra_config": "",
     "tier1_asns": TIER1_ASNS,
+    "frr_version": "8.4.4",
 }
 
 
@@ -244,6 +245,7 @@ class Renderer(object):
         self.pol = Policy()
         self.asn = node["policy"]["own_asn"]
         self.rpki = bool(node["rtr_servers"])
+        self.version = tuple(int(x) for x in re.findall(r"\d+", str(self.opts["frr_version"]))[:2])
 
     def err(self, msg):
         self.errors.append("%s: %s" % (self.node["name"], msg))
@@ -455,6 +457,14 @@ class Renderer(object):
                 "%s: %s is multihop and has no neighbor_interface. FRR starts the session only when the routing table "
                 "has a route to %s other than the default route." % (self.node["name"], s["label"], addr))
 
+    @staticmethod
+    def first_as(s):
+        """FRR 9.1 and later drop routes whose path does not start with the neighbor's AS. That stays on except for
+        route servers, which leave their AS out, and neighbors that show another one. A choice in NetBox wins."""
+        if s.get("enforce_first_as_set"):
+            return s["enforce_first_as"]
+        return s["class"] != "ix-rs" and s["path_asn"] == s["remote_as"]
+
     def ebgp(self, s):
         a = str(ipaddress.ip_address(s["remote_address"]))
         n = "neighbor %s " % a
@@ -469,7 +479,10 @@ class Renderer(object):
             top.append(n + "password " + s["password"])
         if (s["multihop"] or 1) > 1:
             top.append(n + "ebgp-multihop %d" % s["multihop"])
-        if s["enforce_first_as"]:
+        if self.version >= (9, 1):
+            if not self.first_as(s):
+                top.append("no " + n + "enforce-first-as")
+        elif s["enforce_first_as"]:
             top.append(n + "enforce-first-as")
         if s["local_address"]:
             top.append(n + "update-source %s" % ipaddress.ip_address(s["local_address"]))
@@ -588,7 +601,7 @@ class Renderer(object):
         for i, srv in enumerate(self.node["rtr_servers"]):
             if not re.match(r"^[A-Za-z0-9.:-]+$", str(srv["host"])):
                 self.err("RTR cache %r is not a host name or address" % srv["host"])
-            out.append(" rpki cache %s %d preference %d" % (srv["host"], srv["port"], i + 1))
+            out.append(" rpki cache %s%s %d preference %d" % ("tcp " if self.version >= (10, 0) else "", srv["host"], srv["port"], i + 1))
         return out + ["exit", "!"]
 
     def render(self):
@@ -597,7 +610,7 @@ class Renderer(object):
         lists = self.pol.dump(("prefix-list", "as-path", "community"))
         maps = self.pol.dump(("route-map",))
         out = ["! FRR config for %s (%s), written by bgp_auto. Edit NetBox, not this file." % (_text(node["name"]), node["role"]),
-               "frr defaults traditional", "service integrated-vtysh-config", "!"]
+               "! FRR %s" % self.opts["frr_version"], "frr defaults traditional", "service integrated-vtysh-config", "!"]
         # Order matters on the first load: filters exist before any session that uses them.
         out += lists + ["!"] + maps + self.rtr() + statics + ["!"] + self.bfd() + self.ospf() + bgp
         extra = str(self.opts["extra_config"] or "").strip("\n")

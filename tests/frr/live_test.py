@@ -29,14 +29,14 @@ from lab import bf, read, sh, wait_for  # noqa: E402
 def why_not():
     if os.geteuid():
         return "needs root"
-    for t in ("bird", "birdc", "vtysh", "ip", "ansible-playbook", lab.FRR + "/bgpd", lab.FRR + "/frr-reload.py"):
+    for t in ("bird", "birdc", "ip", "unshare", "ansible-playbook", lab.CHROOT + lab.LIB + "/bgpd", lab.CHROOT + lab.LIB + "/frr-reload.py"):
         if not (shutil.which(t) or os.path.exists(t)):
             return "needs " + t
     p = subprocess.run(["ip", "netns", "add", "ftprobe%d" % os.getpid()], stderr=subprocess.DEVNULL)
     if p.returncode:
         return "network namespaces are not available"
     sh("ip", "netns", "del", "ftprobe%d" % os.getpid())
-    where = os.environ.get("FRR_TEST_RPKI_DIR") or "/usr/lib/x86_64-linux-gnu/frr/modules"
+    where = os.environ.get("FRR_TEST_RPKI_DIR") or lab.CHROOT + "/usr/lib/x86_64-linux-gnu/frr/modules"
     if not os.path.exists(os.path.join(where, "bgpd_rpki.so")):
         return "needs FRR's rpki module (package frr-rpki-rtrlib)"
     return None
@@ -58,8 +58,7 @@ class Base(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.tmp = tempfile.mkdtemp(prefix="bgpfrr-")
-        os.chmod(cls.tmp, 0o755)
+        cls.tmp = lab.make_tmp()
         cls.shown = []      # everything a person or a log would get to see
         cls.islands = []
         try:
@@ -73,7 +72,7 @@ class Base(unittest.TestCase):
         for i in cls.islands:
             i.down()
         if not os.environ.get("FRR_TEST_KEEP"):
-            shutil.rmtree(cls.tmp, ignore_errors=True)
+            lab.drop_tmp(cls.tmp)
 
     @classmethod
     def island(cls, *args, **kw):
@@ -118,7 +117,6 @@ class Live(Base):
         cls.F = cls.island("f", "frr", cls.raw).up()
         lab.write(cls.F.path("etc", "daemons"), "bgpd=yes\nospfd=yes\nospf6d=yes\nbfdd=yes\nbgpd_options=\"-A 127.0.0.1 -M rpki\"\n", 0o640)
         cls.bin = os.path.join(cls.tmp, "bin")
-        os.makedirs(cls.bin)
         lab.write(os.path.join(cls.bin, "systemctl"), "#!/bin/sh\necho \"$@\" >> %s/systemctl.log\n" % cls.tmp, 0o755)
 
     def playbook(self, raw=None, *extra, **ev):
@@ -134,11 +132,12 @@ class Live(Base):
                  "bgp_connection": "local", "ansible_become": False, "bgp_mesh": False, "bgp_manage_rpki": False, "bgp_limit": "dut",
                  "routing_daemon": "frr", "frr_vty_socket": self.F.run, "frr_conf_dir": self.F.etc, "bgp_state_dir": self.F.path("state"),
                  "frr_backup_dir": self.F.path("backup"), "frr_deploy_bin": os.path.join(self.bin, "bgp-auto-frr"),
-                 "frr_systemd_dir": self.tmp, "frr_health_settle": int(SETTLE), "frr_health_wait": int(WAIT), "frr_confirm_wait": 30}
+                 "frr_systemd_dir": self.tmp, "frr_bin_dir": self.F.bindir, "frr_lib_dir": self.F.libdir,
+                 "frr_reload_script": self.F.reload_script, "frr_root": lab.CHROOT or "/", "frr_install": False, "frr_health_settle": int(SETTLE), "frr_health_wait": int(WAIT), "frr_confirm_wait": 30}
             if self.F.rpki_dir:
                 v["frr_bgpd_check_args"] = ["--moduledir=" + self.F.rpki_dir]
             v.update(ev)
-            env = dict(os.environ, NETBOX_URL=url, NETBOX_TOKEN="testtoken", ANSIBLE_FORCE_COLOR="0", ANSIBLE_NOCOWS="1",
+            env = dict(self.F.env(), NETBOX_URL=url, NETBOX_TOKEN="testtoken", ANSIBLE_FORCE_COLOR="0", ANSIBLE_NOCOWS="1",
                        ANSIBLE_CONFIG=os.path.join(lab.ROOT, "ansible.cfg"), PATH=self.bin + os.pathsep + os.environ["PATH"],
                        ANSIBLE_LOCAL_TEMP=os.path.join(self.tmp, "at"), ANSIBLE_REMOTE_TEMP=os.path.join(self.tmp, "at"),
                        ANSIBLE_ASYNC_DIR=os.path.join(self.tmp, "async"))
@@ -380,7 +379,7 @@ class Live(Base):
     def start(self, *more):
         path, known = self.F.render(self.changed())
         p = subprocess.Popen([sys.executable, lab.TOOL, "apply", path, "--settle", "20", "--wait", "40"] + known + list(more)
-                             + self.F.tool_args(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+                             + self.F.tool_args(), env=self.F.env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
         status = self.F.path("state", "frr-status.json")
         self.assertTrue(wait_for(lambda: json.loads(read(status))["state"] == "watching", 30))
         return p
@@ -434,12 +433,12 @@ class Live(Base):
             os.kill(int(x), signal.SIGTERM)
         os.kill(int(read(os.path.join(self.F.run, "bgpd.pid"))), signal.SIGTERM)
         self.assertTrue(wait_for(lambda: not os.path.exists(os.path.join(self.F.run, "bgpd.vty")) or
-                                 subprocess.run(["vtysh", "--vty_socket", self.F.run, "-d", "bgpd", "-c", "show version"],
+                                 subprocess.run([self.F.bindir + "/vtysh", "--vty_socket", self.F.run, "-d", "bgpd", "-c", "show version"],
                                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode, 20))
         if os.path.exists(os.path.join(self.F.run, "bgpd.vty")):
             os.unlink(os.path.join(self.F.run, "bgpd.vty"))
         self.F.start_daemon("bgpd")
-        sh("vtysh", "--vty_socket", self.F.run, "--config_dir", self.F.etc, "-f", os.path.join(self.F.etc, "frr.conf"))
+        self.F.vtysh_file(os.path.join(self.F.etc, "frr.conf"))
         self.assertTrue(wait_for(lambda: "1.1.1.0/24" in self.F.frr_routes(NAME)["vultr"], 60))
         self.assertEqual(self.tool("rpki-check")[1]["changed"], False)
         self.F.vtysh("configure", "rpki", "rpki retry_interval 1", "exit")
@@ -637,7 +636,7 @@ class Trouble(Base):
     def start(self, *more, **kw):
         path, known = self.F.render(self.changed())
         p = subprocess.Popen([sys.executable, lab.TOOL, "apply", path, "--settle", "10", "--wait", "30"] + known + list(more) + self.F.tool_args(),
-                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, start_new_session=True)
+                             env=self.F.env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, start_new_session=True)
         self.assertTrue(wait_for(lambda: self.status() == kw.get("until", "watching"), 40, 0.05))
         return p
 
@@ -773,7 +772,7 @@ class TakeOver(Base):
         cls.F.up(frr_start=HAND_WRITTEN)
 
     def render(self):
-        r = bf.frr_render(self.F.model["nodes"]["dut"], lab.IRR)
+        r = bf.frr_render(self.F.model["nodes"]["dut"], lab.IRR, {"frr_version": lab.VERSION})
         self.assertEqual(r["errors"], [])
         lab.write(self.F.path("new.conf"), r["config"])
         return self.F.path("new.conf")
@@ -781,11 +780,19 @@ class TakeOver(Base):
     def test_1_take_over(self):
         self.assertTrue(wait_for(lambda: self.established("lsg", "rs", "dflt"), 60))
         before, host = self.F.counters(), re.search(r"^hostname .*", self.running(), re.M).group(0)
-        args = ["apply", self.render(), "--settle", SETTLE, "--wait", WAIT]
+        # the hand-written config takes every bad route the lab announces, so more than half of them go
+        args = ["apply", self.render(), "--settle", SETTLE, "--wait", "20"]
         code, out, _ = self.tool(*args)
         self.assertEqual(code, 2)
         self.assertIn("203.0.113.107 AS34927 in peer-group UPSTREAMS", out["error"])
         self.assertIn("ip route 45.200.0.0/22 Null0", out["error"])
+        code, out, _ = self.tool(*(args + ["--allow-unmanaged-removal", "--allow-peer-group-conversion"]))
+        self.assertEqual((code, out["state"]), (3, "rolled-back"), out)
+        self.assertRegex(out["error"], r"203\.0\.113\.103: up, but only 21 of 4\d routes accepted")
+        self.assertIn("frr_max_route_loss_percent", out["error"])
+        args += ["--max-route-loss", "70"]
+        self.assertTrue(wait_for(lambda: self.established("lsg", "rs", "dflt"), 60))
+        before = self.F.counters()
         mark = len(self.F.ext_log("lsg"))
         self.assertIn("45.200.0.0/22", self.F.bird_routes("ext-lsg", "dut"))
         with Spy() as spy:

@@ -424,6 +424,7 @@ def _session_view(s, cfg, errors, lists):
         "local_pref": _int(cf.get("local_pref"), cfg["local_pref"][cls]),
         "prepend": _int(cf.get("export_prepend"), cfg["export_prepend"][cls]),
         "enforce_first_as": _bool(cf.get("enforce_first_as"), cfg["enforce_first_as"][cls]),
+        "enforce_first_as_set": cf.get("enforce_first_as") not in (None, ""),
         "allow_private_as": _bool(cf.get("allow_private_as")),
         "accept_default": _bool(cf.get("accept_default")),
         "graceful_shutdown": _bool(cf.get("graceful_shutdown")),

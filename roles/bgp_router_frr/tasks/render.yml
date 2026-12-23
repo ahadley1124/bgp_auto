@@ -1,10 +1,41 @@
 ---
 # Render a node's FRR config into render_dir and check it. Inputs: render_node, render_dir.
 # Also used by playbooks/validate.yml, so it must not need a running FRR.
+- name: Create the render directory
+  ansible.builtin.file:
+    path: "{{ render_dir }}"
+    state: directory
+    mode: "0700"
+  check_mode: false
+  changed_when: false
+
+- name: Copy the deploy tool there
+  ansible.builtin.copy:
+    src: "{{ role_path }}/files/bgp-auto-frr"
+    dest: "{{ render_dir }}/bgp-auto-frr"
+    mode: "0700"
+  check_mode: false
+  changed_when: false
+
+# The lines FRR wants differ between versions, so the installed one decides. It has to be a tested one.
+- name: Which FRR is installed
+  ansible.builtin.command:
+    argv: "{{ [render_dir ~ '/bgp-auto-frr', 'version', '--libdir', frr_lib_dir] + (['--allow-untested-version'] if frr_allow_untested_version | bool else []) }}"
+  register: frr_installed
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Stop when that FRR was not tested
+  ansible.builtin.fail:
+    msg: "{{ (frr_installed.stdout_lines | default([], true) | last | default('{}') | from_json).error | default(frr_installed.stderr | default(frr_installed.msg | default('no output'))) }}"
+  when: frr_installed.rc | default(1) != 0
+
 - name: Render the FRR config
   ansible.builtin.set_fact:
     frr_rendered: >-
       {{ render_node | bgp_frr_render(hostvars['localhost'].bgp_irr_data, {
+           'frr_version': (frr_installed.stdout_lines | last | from_json).version,
            'extra_config': frr_extra_config,
            'max_prefix_restart_minutes': frr_max_prefix_restart_minutes,
            'tier1_asns': bird_tier1_asns,
@@ -21,14 +52,6 @@
     msg: "{{ frr_rendered.warnings }}"
   when: frr_rendered.warnings | length > 0
 
-- name: Create the render directory
-  ansible.builtin.file:
-    path: "{{ render_dir }}"
-    state: directory
-    mode: "0700"
-  check_mode: false
-  changed_when: false
-
 - name: Write the rendered config
   ansible.builtin.copy:
     dest: "{{ render_dir }}/frr.conf"
@@ -39,17 +62,9 @@
   check_mode: false
   changed_when: false
 
-- name: Copy the deploy tool next to it
-  ansible.builtin.copy:
-    src: "{{ role_path }}/files/bgp-auto-frr"
-    dest: "{{ render_dir }}/bgp-auto-frr"
-    mode: "0700"
-  check_mode: false
-  changed_when: false
-
-- name: Check the rendered config with vtysh and bgpd
+- name: Check the rendered config with vtysh and spare FRR daemons
   ansible.builtin.command:
-    argv: "{{ [render_dir ~ '/bgp-auto-frr', 'validate', render_dir ~ '/frr.conf', '--bindir', frr_bin_dir, '--libdir', frr_lib_dir] + frr_bgpd_check_args | map('regex_replace', '^', '--bgpd-arg=') | list }}"
+    argv: "{{ [render_dir ~ '/bgp-auto-frr', 'validate', render_dir ~ '/frr.conf', '--bindir', frr_bin_dir, '--libdir', frr_lib_dir, '--reload-script', frr_reload_script, '--frr-root', frr_root] + (['--allow-untested-version'] if frr_allow_untested_version | bool else []) + frr_bgpd_check_args | map('regex_replace', '^', '--bgpd-arg=') | list }}"
   register: frr_valid
   changed_when: false
   check_mode: false

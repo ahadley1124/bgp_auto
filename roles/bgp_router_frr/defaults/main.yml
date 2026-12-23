@@ -5,7 +5,8 @@ frr_bin_dir: /usr/bin
 frr_lib_dir: /usr/lib/frr
 frr_reload_script: /usr/lib/frr/frr-reload.py
 frr_vty_socket: ""            # directory of the vty sockets, empty = FRR's default
-frr_bgpd_check_args: []       # extra arguments for `bgpd -C`
+frr_bgpd_check_args: []       # extra arguments for the spare bgpd that checks a config
+frr_root: /                   # file system FRR lives in
 frr_service: frr
 frr_manage_service: true
 frr_systemd_dir: /etc/systemd/system
@@ -23,6 +24,9 @@ frr_packages: [frr, frr-pythontools, frr-rpki-rtrlib]
 # time above ospf_dead + the 30 s iBGP hold time, or a broken underlay is noticed too late.
 frr_health_wait: 120
 frr_health_settle: 45
+# A session that is up but accepts less than this share of the routes it had fails the deploy as well, and so does one
+# that announces nothing any more. Raise it for a run that is meant to filter more; 100 switches the check off.
+frr_max_route_loss_percent: 50
 # The router also puts the old config back when Ansible cannot reach it any more to confirm the change.
 frr_confirm_wait: 60
 
@@ -30,7 +34,7 @@ frr_confirm_wait: 60
 allow_unmanaged_removal: false            # delete sessions and other config that NetBox does not know
 frr_allow_peer_group_conversion: false    # reset sessions that are in a hand-written peer-group
 frr_allow_restart: false                  # restart a running FRR to enable a daemon or the rpki module
-frr_allow_untested_version: false         # run on an FRR other than 8.4
+frr_allow_untested_version: false         # run on an FRR other than 8.4.x and 10.6.1
 
 # FRR does not take a rejected route back when its ROA is corrected. Learned routes are filtered again this often.
 frr_rpki_recheck_seconds: 3600
