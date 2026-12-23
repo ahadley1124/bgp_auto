@@ -14,8 +14,9 @@ The last line on stdout is a JSON result. Exit codes: 0 fine, 2 refused or inval
 changed), 3 applied but put back, 4 the old config could not be put back completely.
 
 The apply runs entirely on the router and undoes itself, so it does not matter if the change cuts
-off whoever started it. /etc/frr/frr.conf is only written once the change is accepted: a reboot in
-the middle comes back with the old config.
+off whoever started it. A second process, the guard, puts the old config back when the first one is
+killed. /etc/frr/frr.conf is only written once the change is accepted: a reboot in the middle comes
+back with the old config.
 
 Passwords are never printed. Everything shown passes through Redactor.
 """
@@ -26,6 +27,7 @@ import json
 import logging
 import os
 import re
+import select
 import shutil
 import signal
 import subprocess
@@ -36,6 +38,7 @@ import time
 TESTED_VERSIONS = ("8.4",)
 HIDDEN = "<hidden>"
 WORK = "bgp-auto-frr-work."
+STEP_TIMEOUT = 600
 # Box-level lines that are not ours: carried over from the running config as they are.
 KEEP = ("hostname ", "domainname ", "log ", "no log ", "service ", "no service ", "agentx", "username ", "password ",
         "enable password ", "line vty", "debug ", "ip nht ", "ipv6 nht ", "zebra ", "allow-external-route-update")
@@ -89,12 +92,19 @@ class Redactor(object):
 def write_private(path, text, mode=0o600):
     tmp = path + ".tmp"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
-    with os.fdopen(fd, "w") as f:
-        f.write(text)
-        f.flush()
-        os.fsync(f.fileno())
-    os.chmod(tmp, mode)
-    os.replace(tmp, path)
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:  # a full disk: do not leave half a file with passwords behind
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 class Router(object):
@@ -104,6 +114,8 @@ class Router(object):
         self.a = a
         self.redact = Redactor()
         self.work = None
+        self.old_work = []
+        self.busy = None    # pipe that the commands of load() keep open, so the guard knows when they are gone
         self.lib = None
 
     # ---- plumbing
@@ -117,7 +129,49 @@ class Router(object):
         return self
 
     def __exit__(self, *exc):
-        shutil.rmtree(self.work, ignore_errors=True)
+        for path in self.old_work + [self.work]:
+            shutil.rmtree(path, ignore_errors=True)
+
+    def reserve(self, size):
+        """Space that putting the old config back can count on, whatever fills the disk meanwhile."""
+        try:
+            with open(os.path.join(self.work, "reserve"), "wb") as f:
+                os.posix_fallocate(f.fileno(), 0, size)
+        except OSError as e:
+            raise Refused("not enough free space in %s to undo a change safely: %s" % (self.a.state_dir, e))
+
+    def release(self):
+        try:
+            os.unlink(os.path.join(self.work, "reserve"))
+        except OSError:
+            pass
+
+    def move_work(self):
+        """The disk is full or broken: work in memory."""
+        for base in ("/run", "/dev/shm", tempfile.gettempdir()):
+            try:
+                path = tempfile.mkdtemp(prefix=WORK, dir=base)
+                self.old_work.append(path)
+                write_private(os.path.join(path, "vtysh.conf"), "service integrated-vtysh-config\n")
+                self.old_work[-1], self.work = self.work, path
+                return
+            except OSError:
+                continue
+
+    def step(self, args):
+        """Run a command that changes the router. When we are stopped it stops too, with everything it started."""
+        p = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True,
+                             start_new_session=True, pass_fds=(self.busy,) if self.busy is not None else ())
+        try:
+            out, _ = p.communicate(timeout=STEP_TIMEOUT)
+        except BaseException:
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            p.wait()
+            raise
+        return p.returncode, out
 
     def vtysh_args(self):
         out = [os.path.join(self.a.bindir, "vtysh"), "--config_dir", self.work]
@@ -399,6 +453,8 @@ class Plan(object):
                     for word in ("remote-as", "local-as", "password", "update-source", "ebgp-multihop"):
                         if neighbor_value(rows, word) != neighbor_value(new[name], word):
                             self.rekeyed.append("%s (%s changes)" % (name, word))
+                    on, keep = ({keys[1:] for keys, rest in x if rest == "activate"} for x in (rows, new[name]))
+                    self.unmanaged_sessions += ["%s: its `%s`" % (session_label(inst, name, rows), " ".join(af)) for af in sorted(on - keep)]
                     continue
                 self.removed_sessions.append((inst, name, session_label(inst, name, rows)))
                 if inst not in bgp_contexts(self.target) or name not in self.known:
@@ -460,25 +516,79 @@ class Plan(object):
         if why:
             raise Refused("\n".join(why))
 
-    # ---- the first of the two steps
-    def groundwork(self):
-        """Commands to run before frr-reload.py, which deletes old objects before it moves sessions off them.
+    # ---- what has to happen before frr-reload.py, which deletes old objects before it moves sessions off them
+    def _in_use(self):
+        """Names of the policy objects that sessions and other config of the running router refer to."""
+        words, use = {}, set()
+        for keys, ctx in self.running.contexts.items():
+            name = object_name(keys[0])
+            refs = {w for ln in ctx.lines for w in ln.split()}
+            if name:
+                words.setdefault(name.split(" ")[-1], set()).update(refs)
+            else:
+                use |= refs | set(keys[0].split())
+        todo = [w for w in use if w in words]
+        while todo:
+            more = [w for w in words[todo.pop()] if w in words and w not in use]
+            use.update(more)
+            todo += more
+        return use
 
-        New policy objects are created next to the old ones, then each existing session is pointed at its new
-        policy in one command. Passwords and removed sessions are handled here too, because frr-reload.py would
-        put `no neighbor X password <secret>` on a command line where every local user can read it.
-        """
+    def objects(self):
+        """Commands that create the new policy objects next to the old ones. No session changes its filter here.
+
+        An object can be there but be damaged: a run that was stopped while it deleted old filters leaves a
+        route-map without its first entries, which would let everything through. Those are made whole first."""
         out = ["no log commands"] if self.command_log else []
-        have = {object_name(k[0]) for k in self.running.contexts} - {None}
+        have, use = {object_name(k[0]) for k in self.running.contexts} - {None}, self._in_use()
+        differs = {object_name(re.sub(r"^no ", "", k[0])) for k, _ in self.add + self.rem} - {None}
+        fresh = []
+        self.created = set()
         for keys, ctx in self.target.contexts.items():
             name = object_name(keys[0])
-            if name and name not in have:
-                out += [keys[0]] + [" " + ln for ln in ctx.lines]
-                if keys[0].startswith("route-map "):
-                    out.append("exit")
+            if not name or name not in differs:
+                continue
+            if name in have:
+                bare = name.split(" ")[-1]
+                if bare in use and not re.search(r"-[0-9a-f]{8}$", bare):
+                    continue  # written by hand and in use: frr-reload.py edits it in place
+                if bare not in use and name not in self.created:
+                    fresh.append("no " + name)
+            self.created.add(name)
+            out += [keys[0]] + [" " + ln for ln in ctx.lines]
+            if keys[0].startswith("route-map "):
+                out.append("exit")
+        out[0:0] = sorted(fresh, key=lambda c: not c.startswith("no route-map "))
         if self.rpki_changed:
             # The `exit` is what makes FRR connect to the validator; frr-reload.py leaves it out.
             out += ["rpki"] + [" " + ln for ln in self.target.contexts[("rpki",)].lines] + ["exit"]
+        # Our own prefixes get their origin tag before the sessions get filters that ask for it, and a blackhole
+        # route replaces another one without a gap. Otherwise they would be withdrawn everywhere for a moment.
+        for keys, ctx in self.target.contexts.items():
+            if re.match(r"(ip|ipv6) route \S+ blackhole$", keys[0]) and keys not in self.running.contexts:
+                out.append(keys[0])
+        for keys, ctx in self.target.contexts.items():
+            if keys[0].startswith("router bgp") and keys in self.running.contexts:
+                old = self.running.contexts[keys].lines
+                known = {ln.split()[1] for ln in old if ln.startswith("network ")}
+                lines = [ln for ln in ctx.lines if ln.startswith("network ") and ln not in old and ln.split()[1] in known]
+                if lines:
+                    out += [keys[0]] + [" " + k for k in keys[1:]] + ["  " + ln for ln in lines]
+                    out += ([" exit-address-family"] if keys[1:] else []) + ["exit"]
+        return "\n".join(out) + "\n"
+
+    def moves(self):
+        """Commands that point each existing session at its new policy in one step.
+
+        Passwords and removed sessions are handled here too, because frr-reload.py would put
+        `no neighbor X password <secret>` on a command line where every local user can read it.
+        """
+        out = []
+        for keys, line in self.rem:
+            if keys[0].startswith("interface ") and line:
+                m = re.match(r"ip ospf (message-digest-key \d+(?= md5 )|authentication-key(?= ))", line)
+                if m:
+                    out += [keys[0], " no ip ospf " + m.group(1), "exit"]
         for inst in bgp_contexts(self.running):
             if inst not in bgp_contexts(self.target):
                 continue
@@ -499,6 +609,10 @@ class Plan(object):
                 was, now = neighbor_value(old[name], "password"), neighbor_value(rows, "password")
                 if was != now:
                     top.append("neighbor %s password %s" % (name, now) if now else "no neighbor %s password" % name)
+            for keys, line in self.rem:
+                m = re.match(r"neighbor (\S+) password ", line or "")
+                if keys == (inst,) and m and m.group(1) not in old:
+                    top.append("no neighbor %s password" % m.group(1))  # a peer-group
             out.append(inst)
             for sub, lines in af.items():
                 out += [" " + s for s in sub] + ["  " + ln for ln in lines] + ([" exit-address-family"] if sub else [])
@@ -517,12 +631,22 @@ def object_name(top):
 
 def load(router, plan):
     """Bring the router to plan.target. Raises Failed when the result is not exactly that."""
-    path = os.path.join(router.work, "groundwork.conf")
-    write_private(path, plan.groundwork())
-    p = subprocess.run(router.vtysh_args() + ["-f", path], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
-    os.unlink(path)
-    if p.returncode:
-        raise Failed("FRR refused the first step:\n" + router.redact(p.stdout.strip()[-1500:]))
+    def run_file(text):
+        path = os.path.join(router.work, "groundwork.conf")
+        write_private(path, text)
+        try:
+            code, out = router.step(router.vtysh_args() + ["-f", path])
+        finally:
+            os.unlink(path)
+        if code:
+            raise Failed("FRR refused the first step:\n" + router.redact(out.strip()[-1500:]))
+    run_file(plan.objects())
+    # A session is only moved to a filter that is there completely.
+    add, rem = router.difference(plan.target)
+    half = {object_name(re.sub(r"^no ", "", k[0])) for k, _ in add + rem} & plan.created
+    if half:
+        raise Failed("FRR did not take these filters completely, no session was moved to them: %s" % ", ".join(sorted(half)))
+    run_file(plan.moves())
     if plan.rpki_changed:
         # New sessions should find a filled table: FRR does not go back to routes it accepted before that.
         wait_until(router.rpki_synced, router.a.rpki_wait)
@@ -533,13 +657,15 @@ def load(router, plan):
     args = [sys.executable, "-W", "ignore", router.a.reload_script, "--reload", "--stdout", "--bindir", router.a.bindir,
             "--confdir", router.work, "--rundir", router.work]
     args += ["--vty_socket", router.a.vty_socket] if router.a.vty_socket else []
-    p = subprocess.run(args + [conf], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
-    os.unlink(conf)
+    try:
+        _, said = router.step(args + [conf])
+    finally:
+        os.unlink(conf)
     add, rem = router.difference(plan.target)
     if add or rem:
         raise Failed("the config did not load completely. Still different:\n%s\nfrr-reload.py said:\n%s" % (
             router.show_difference(add, rem),
-            router.redact("\n".join(ln for ln in p.stdout.splitlines() if not re.search(r"\bINFO\b|^ ?['\[]", ln))[-1000:])))
+            router.redact("\n".join(ln for ln in said.splitlines() if not re.search(r"\bINFO\b|^ ?['\[]", ln))[-1000:])))
     if plan.rpki_changed:
         router.vtysh("configure", "rpki", "exit")
         router.recheck_routes()
@@ -588,7 +714,7 @@ class State(object):
         self.a = a
         self.last = os.path.join(a.state_dir, "frr-last-applied.conf")
         self.status_path = os.path.join(a.state_dir, "frr-status.json")
-        self.run = None
+        self.run = self.saved = None
 
     def lock(self, mine):
         os.makedirs(self.a.state_dir, mode=0o750, exist_ok=True)
@@ -656,30 +782,95 @@ def write_disk(a, text):
 
 def put_back(router, saved, before, adj_before, log):
     """Return to a saved running config. Returns what is still wrong ([] when all is well)."""
+    router.release()
     end = time.monotonic() + 60
     while True:  # bgpd may be restarting if the change crashed it
         try:
             router.vtysh("show version")
             router.vtysh("show running-config")
             break
-        except (Failed, subprocess.TimeoutExpired):
+        except Exception as e:
             if time.monotonic() > end:
-                return ["FRR does not answer"]
+                return ["FRR does not answer: %s" % e]
             time.sleep(2)
-    for attempt in (1, 2):
+    for attempt in (1, 2, 3):
         try:
             plan = Plan(router, saved)
             load(router, plan)
             break
-        except (Failed, Refused, subprocess.TimeoutExpired) as e:
-            log("putting the old config back, attempt %d: %s" % (attempt, e))
-            if attempt == 2:
-                return [str(e)]
+        except Exception as e:  # nothing may escape here: this is the last line of defence
+            log("putting the old config back, attempt %d: %s" % (attempt, router.redact(str(e))))
+            if attempt == 3:
+                return [router.redact(str(e))]
+            if isinstance(e, OSError):
+                router.move_work()
     try:
         watch(router, plan.target, before, adj_before, router.a.wait, min(router.a.settle, 10), log)
-    except Failed as e:
+    except Exception as e:
         return ["the old config is back, but: %s" % e]
     return []
+
+
+def undo(router, state, saved, disk, last, before, adj, log, error):
+    """Everything back to how it was before a run. Returns the result of that run."""
+    wrong = put_back(router, saved, before, adj, log)
+
+    def back(what, fn):
+        try:
+            fn()
+        except Exception as e:
+            wrong.append("%s could not be written: %s" % (what, e))
+    if disk is not None:
+        back("frr.conf", lambda: write_disk(router.a, disk))
+    if state.last_text() != last:
+        back(state.last, lambda: write_private(state.last, last))
+    out = {"changed": True, "state": "rollback-failed" if wrong else "rolled-back", "error": router.redact(error),
+           "still_wrong": [router.redact(w) for w in wrong], "backup": state.saved}
+    try:
+        state.set(out["state"], backup=state.saved, error=out["error"])
+    except OSError as e:
+        log("cannot write %s: %s" % (state.status_path, e))
+        if not wrong:
+            os.unlink(state.status_path)  # possible on a full disk; else the next run believes this one was cut off
+    return out
+
+
+class Guard(object):
+    """A process of its own that undoes the run when the main process dies without a word (kill -9, out of memory,
+    Ansible's time limit). It also holds the lock until it is done."""
+
+    def __init__(self, router, state, undo_run):
+        alive, self.alive = os.pipe()
+        busy, router.busy = os.pipe()
+        self.pid = os.fork()
+        if self.pid:
+            os.close(alive)
+            os.close(busy)
+            return
+        code = 1
+        try:
+            os.setsid()
+            for s in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
+                signal.signal(s, signal.SIG_IGN)
+            null = os.open(os.devnull, os.O_RDWR)
+            for fd in (0, 1, 2):
+                os.dup2(null, fd)
+            os.close(self.alive)
+            os.close(router.busy)
+            router.busy = None
+            if not os.read(alive, 1):
+                select.select([busy], [], [], STEP_TIMEOUT)  # a command it had started may still be changing things
+                out = undo_run("the deploy process was killed")
+                if state.run:
+                    write_private(os.path.join(router.a.state_dir, "frr-result.json"), json.dumps(dict(out, run=state.run)) + "\n")
+                router.__exit__()
+            code = 0
+        finally:
+            os._exit(code)
+
+    def dismiss(self):
+        os.write(self.alive, b"x")
+        os.waitpid(self.pid, 0)
 
 
 def cmd_apply(router, a, log, check=False):
@@ -709,16 +900,23 @@ def cmd_apply(router, a, log, check=False):
         return dict(result, state="unchanged", down=sorted(n for n, s in before.items() if s["state"] != "Established"))
 
     state.run = a.run or time.strftime("%Y%m%d-%H%M%S")
-    backup = state.backup(plan.running_text)
+    router.reserve(max(1 << 20, 8 * (len(plan.running_text) + len(plan.reload))))
+    backup = state.saved = state.backup(plan.running_text)
     result["backup"] = backup
+    saved = os.path.join(backup, "frr.conf")
+    disk, last = open(saved).read() if os.path.exists(saved) else None, state.last_text()
     state.set("applying", backup=backup)
+
+    def undo_run(error):
+        return undo(router, state, plan.running_text, disk, last, before, adj, log, error)
 
     def stop(signum, frame):
         raise Failed("stopped by signal %d" % signum)
     signal.signal(signal.SIGHUP, signal.SIG_IGN)
-    signal.signal(signal.SIGTERM, stop)
-    signal.signal(signal.SIGINT, stop)
+    guard = Guard(router, state, undo_run)
     try:
+        signal.signal(signal.SIGTERM, stop)
+        signal.signal(signal.SIGINT, stop)
         load(router, plan)
         state.set("watching", backup=backup)
         after = watch(router, plan.target, before, adj, a.wait, a.settle, log)
@@ -731,20 +929,19 @@ def cmd_apply(router, a, log, check=False):
                     raise Failed("nobody confirmed within %d s, so this router may have become unreachable" % a.confirm_wait)
                 time.sleep(0.5)
             os.unlink(path)
-        write_disk(a, plan.disk)
         write_private(state.last, plan.reload)
+        for s in (signal.SIGTERM, signal.SIGINT):
+            signal.signal(s, signal.SIG_IGN)
+        write_disk(a, plan.disk)  # last: when it fails, the old file is still there
     except Exception as e:  # whatever it was, the old config goes back
         for s in (signal.SIGTERM, signal.SIGINT):
             signal.signal(s, signal.SIG_IGN)
         log("FAILED: %s\nputting the previous config back" % router.redact(str(e)))
-        wrong = put_back(router, plan.running_text, before, adj, log)
-        saved = os.path.join(backup, "frr.conf")
-        if os.path.exists(saved):
-            write_disk(a, open(saved).read())
-        result.update(state="rollback-failed" if wrong else "rolled-back", error=router.redact(str(e)),
-                      still_wrong=[router.redact(w) for w in wrong])
-        state.set(result["state"], backup=backup, error=result["error"])
+        result.update(undo_run(str(e)))
+        guard.dismiss()
         return result
+    guard.dismiss()
+    router.release()
     result.update(
         state="applied",
         # a session that was deleted and made anew starts counting at 1 again, so its age matters too
@@ -752,7 +949,10 @@ def cmd_apply(router, a, log, check=False):
             after[n]["established"] != was["established"] or after[n]["since"] > was["since"] + 2)),
         down=sorted(n for n, s in after.items() if s["state"] != "Established"),
         received={n: [before.get(n, {}).get("received", 0), s["received"]] for n, s in sorted(after.items())})
-    state.set("applied", backup=backup)
+    try:
+        state.set("applied", backup=backup)
+    except OSError as e:
+        log("cannot write %s: %s" % (state.status_path, e))
     return result
 
 
@@ -763,10 +963,13 @@ def cmd_rollback(router, a, log):
     if not path or not os.path.isfile(os.path.join(path, "running.conf")):
         raise Refused("no backup found in %s" % (path or a.backup_dir))
     log("putting back %s" % path)
+    for s in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
+        signal.signal(s, signal.SIG_IGN)  # half way is the worst place to stop
     wrong = put_back(router, open(os.path.join(path, "running.conf")).read(), {}, set(), log)
     saved = os.path.join(path, "frr.conf")
-    if os.path.exists(saved):
-        write_disk(a, open(saved).read())
+    # without a saved file the running config is written, or a reboot would bring back what was just undone
+    if os.path.exists(saved) or not wrong:
+        write_disk(a, open(saved if os.path.exists(saved) else os.path.join(path, "running.conf")).read())
     out = {"changed": True, "state": "rollback-failed" if wrong else "restored", "backup": path, "still_wrong": wrong}
     state.set(out["state"], backup=path)
     return out
@@ -907,7 +1110,10 @@ def main(argv=None):
         out, code = {"state": "failed", "changed": False, "error": str(e)}, 2
         log("FAILED, nothing was changed: %s" % e)
     if a.command == "apply" and a.run:
-        write_private(os.path.join(a.state_dir, "frr-result.json"), json.dumps(dict(out, run=a.run)) + "\n")
+        try:
+            write_private(os.path.join(a.state_dir, "frr-result.json"), json.dumps(dict(out, run=a.run)) + "\n")
+        except OSError as e:
+            log("cannot write the result file: %s" % e)
     print(json.dumps(out))
     return code
 

@@ -399,13 +399,12 @@ class Live(Base):
         out, err = p.communicate(timeout=60)
         self.assertEqual(json.loads(out.splitlines()[-1])["state"], "rolled-back", err)
         self.assertEqual((p.returncode, self.running(), self.disk()), (3, running, disk))
-        p = self.start()                    # killed outright: nothing can undo it, so the next run says so
-        p.kill()
-        p.communicate()
+        # the router lost power: FRR comes back with the old file, and the next run asks someone to look
+        path = self.F.path("state", "frr-status.json")
+        lab.write(path, json.dumps(dict(json.loads(read(path)), state="watching")))
         code, out, _ = self.apply(self.raw)
         self.assertEqual(code, 2)
         self.assertIn("cut off in the middle", out["error"])
-        self.assertEqual(self.disk(), disk, "a reboot at this point would load the old config")
         code, out, _ = self.tool("rollback", "--settle", SETTLE)
         self.assertEqual((code, out["state"]), (0, "restored"), out)
         self.assertEqual(self.running(), running)
@@ -583,6 +582,154 @@ class V6Policy(Base):
                 self.assertEqual(lab.no_extra_no_export(frr[s[0]]), bird, "path, local-pref and communities")
 
 
+class Spy(object):
+    """Every command line that was visible while it ran."""
+
+    def __enter__(self):
+        self.argv, self.stop = set(), threading.Event()
+        self.thread = threading.Thread(target=self.look)
+        self.thread.start()
+        return self
+
+    def look(self):
+        while not self.stop.is_set():
+            for pid in os.listdir("/proc"):
+                if pid.isdigit():
+                    try:
+                        self.argv.add(read("/proc/%s/cmdline" % pid))
+                    except OSError:
+                        pass
+
+    def __exit__(self, *exc):
+        self.stop.set()
+        self.thread.join()
+
+
+@unittest.skipIf(SKIP, SKIP)
+class Trouble(Base):
+    """The ways a run can break off, and what the router is left with."""
+
+    @classmethod
+    def build(cls):
+        cls.raw = lab.netbox([s for s in lab.SESSIONS if s[0] in ("lsg", "rs", "nlup")])
+        cls.F = cls.island("x", "frr", cls.raw).up()
+
+    def setUp(self):
+        code, out, _ = self.apply(self.raw)
+        self.assertEqual(code, 0, out)
+        self.assertTrue(wait_for(lambda: self.established("lsg", "rs", "10.255.255.2"), 60))
+        self.before, self.was = self.F.counters(), (self.running(), read(os.path.join(self.F.etc, "frr.conf")))
+
+    def now(self):
+        return self.running(), read(os.path.join(self.F.etc, "frr.conf"))
+
+    def changed(self):
+        raw = copy.deepcopy(self.raw)
+        raw["peers"][0]["custom_fields"].update(export_prepend=3, local_pref=150)
+        return raw
+
+    def status(self):
+        try:
+            return json.loads(read(self.F.path("state", "frr-status.json")))["state"]
+        except (OSError, ValueError):
+            return ""
+
+    def start(self, *more, **kw):
+        path, known = self.F.render(self.changed())
+        p = subprocess.Popen([sys.executable, lab.TOOL, "apply", path, "--settle", "10", "--wait", "30"] + known + list(more) + self.F.tool_args(),
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, start_new_session=True)
+        self.assertTrue(wait_for(lambda: self.status() == kw.get("until", "watching"), 40, 0.05))
+        return p
+
+    def leaks(self, name):
+        return set(re.findall(r"dut\.ipv4 > (?:added|updated)\S*(?: \[best\])? (\S+)", self.F.ext_log(name))) - OWN
+
+    def test_1_half_deleted_filters_are_not_used(self):
+        """frr-reload.py deletes the old filters entry by entry. Stopped there, a rollback finds a route-map whose
+        first entries, the ones that reject, are gone."""
+        code, out, _ = self.apply(self.changed())
+        self.assertEqual((code, out["state"]), (0, "applied"), out)
+        saved = read(os.path.join(out["backup"], "running.conf"))
+        rest = re.findall(r"^route-map EXP_tr_lsg-.*?^exit$", saved, re.S | re.M)[3:]
+        self.assertTrue(rest and " deny " not in rest[0], rest)
+        lab.write(self.F.path("half.conf"), "\n".join(rest) + "\n")
+        self.F.vtysh_file(self.F.path("half.conf"))
+        code, out, _ = self.tool("rollback", "--settle", SETTLE)
+        self.assertEqual((code, out["state"]), (0, "restored"), out)
+        self.assertEqual(self.leaks("lsg"), set(), "the full table went to a transit")
+        self.assertEqual(self.now(), self.was)
+        self.assert_undisturbed(self.before, self.F.counters())
+
+    def test_2_killed_while_watching(self):
+        p = self.start("--run", "k2")
+        os.killpg(p.pid, signal.SIGKILL)
+        p.communicate()
+        self.assertTrue(wait_for(lambda: self.status() == "rolled-back", 60), self.status())
+        self.assertEqual(self.now(), self.was)
+        code, out, _ = self.tool("await", "k2", "--final", "--wait", "5")
+        self.assertEqual((out["state"], out["error"]), ("rolled-back", "the deploy process was killed"))
+        self.assert_undisturbed(self.before, self.F.counters())
+
+    def test_3_killed_while_changing(self):
+        p = self.start(until="applying")
+        self.assertTrue(wait_for(lambda: self.running() != self.was[0], 20, 0.05))
+        os.killpg(p.pid, signal.SIGKILL)
+        p.communicate()
+        self.assertTrue(wait_for(lambda: self.status() == "rolled-back", 90), self.status())
+        self.assertEqual(self.now(), self.was)
+        self.assertEqual(self.leaks("lsg"), set())
+        self.assert_undisturbed(self.before, self.F.counters())
+        self.assertEqual([x for x in os.listdir(self.F.path("state")) if x.startswith("bgp-auto-frr")], [])
+
+    def test_4_disk_full(self):
+        state = self.F.path("state")
+        shutil.rmtree(state)
+        os.makedirs(state)
+        sh("mount", "-t", "tmpfs", "-o", "size=4m", "none", state)
+        self.addCleanup(sh, "umount", state)
+        p = self.start("--confirm-wait", "2")
+        stop = threading.Event()
+
+        def fill():  # takes every byte that becomes free
+            n = 0
+            while not stop.is_set():
+                n += 1
+                try:
+                    with open(os.path.join(state, "junk%d" % n), "wb", buffering=0) as f:
+                        while True:
+                            f.write(b"x" * 4096)
+                except OSError:
+                    time.sleep(0.01)
+        t = threading.Thread(target=fill)
+        t.start()
+        try:
+            out, err = p.communicate(timeout=120)
+        finally:
+            stop.set()
+            t.join()
+        self.assertEqual(self.now(), self.was, err)
+        out = json.loads(out.splitlines()[-1])
+        self.assertEqual((p.returncode, out["state"]), (3, "rolled-back"), err)
+        self.assert_undisturbed(self.before, self.F.counters())
+        # and with no room to begin with nothing is touched
+        path, known = self.F.render(self.changed())
+        for name in os.listdir(state):
+            if name.startswith("junk"):
+                os.unlink(os.path.join(state, name))
+        with open(os.path.join(state, "junk"), "wb") as f:
+            f.write(b"x" * (3 << 20) + b"x" * (300 << 10))
+        code, out, _ = self.tool("apply", path, *known)
+        self.assertEqual((code, out["state"]), (2, "refused"), out)
+        self.assertIn("not enough free space", out["error"])
+        self.assertEqual(self.now(), self.was)
+
+    def test_5_second_address_family_is_not_dropped_silently(self):
+        self.F.vtysh("configure", "router bgp 17290", "address-family ipv6 unicast", "neighbor %s activate" % ADDR["rs"])
+        code, out, _ = self.apply(self.raw)
+        self.assertEqual(code, 2, out)
+        self.assertIn("its `address-family ipv6 unicast`", out["error"])
+
+
 HAND_WRITTEN = """frr defaults traditional
 log syslog informational
 ip prefix-list MINE seq 5 permit 45.200.0.0/22
@@ -596,6 +743,8 @@ router bgp 17290
  bgp router-id 10.255.255.1
  no bgp ebgp-requires-policy
  neighbor UPSTREAMS peer-group
+ neighbor OLD peer-group
+ neighbor OLD password fixture-pass-group
  neighbor 203.0.113.102 remote-as 205941
  neighbor 203.0.113.102 password %s
  neighbor 203.0.113.102 update-source 203.0.113.10
@@ -637,8 +786,13 @@ class TakeOver(Base):
         self.assertEqual(code, 2)
         self.assertIn("203.0.113.107 AS34927 in peer-group UPSTREAMS", out["error"])
         self.assertIn("ip route 45.200.0.0/22 Null0", out["error"])
-        code, out, _ = self.tool(*(args + ["--allow-unmanaged-removal", "--allow-peer-group-conversion"]))
+        mark = len(self.F.ext_log("lsg"))
+        self.assertIn("45.200.0.0/22", self.F.bird_routes("ext-lsg", "dut"))
+        with Spy() as spy:
+            code, out, _ = self.tool(*(args + ["--allow-unmanaged-removal", "--allow-peer-group-conversion"]))
         self.assertEqual((code, out["state"], out["reset"]), (0, "applied", ["203.0.113.107"]), out)
+        self.assertFalse([a for a in spy.argv if "fixture-pass-" in a], "a password was on a command line")
+        self.assertNotRegex(self.F.ext_log("lsg")[mark:], r"dut\.ipv4 > removed", "our prefix was withdrawn for a moment")
         self.assert_undisturbed(before, self.F.counters(), but=[ADDR["dflt"]])
         text = self.running()
         self.assertNotIn("no bgp ebgp-requires-policy", text)

@@ -410,6 +410,9 @@ protocol bgp dut { local %s as %d; neighbor %s as %d; multihop 2; strict bind on
             args += ["-c", c]
         return sh(*args, **kw)
 
+    def vtysh_file(self, path):
+        return sh("vtysh", "--vty_socket", self.run, "--config_dir", self.etc, "-f", path)
+
     def vj(self, cmd):
         try:
             return json.loads(self.vtysh(cmd, check=False) or "{}")

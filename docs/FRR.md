@@ -7,7 +7,9 @@ Tested with **FRR 8.4.4**; other versions are refused unless you set `frr_allow_
 
 Set the device custom field `routing_daemon` to `frr` in NetBox (`scripts/netbox_bootstrap.py` creates the field),
 or the Ansible host variable `routing_daemon: frr`. The variable wins. The default is `bird`, and nothing changes for
-those hosts. If the fact `routing_daemon_detected` is set and names another daemon, the playbook stops.
+those hosts. If the fact `routing_daemon_detected` is set and names another daemon, the playbook stops. It also stops
+when the other daemon is running on the router: two daemons with one router id would fight over every session. Moving a
+router from BIRD to FRR therefore starts by hand with `systemctl disable --now bird`, which drops its sessions.
 
 ```
 ansible-playbook -i localhost, playbooks/validate.yml                                              # render and parse only
@@ -24,24 +26,28 @@ overwrite each other. Do not use this role on such a host.
 
 1. Checks the config with `vtysh -C` and `bgpd -C`. The router is not touched if either complains.
 2. Compares it with the running config, shows the difference (passwords hidden) and refuses unsafe changes (below).
-3. Saves the running config and `frr.conf` in `/var/backups/bgp-auto/frr-<time>/`.
-4. Creates the new filters next to the old ones, moves each session to its new filter in one step, then lets
+3. Reserves the disk space an undo needs, and saves the running config and `frr.conf` in
+   `/var/backups/bgp-auto/frr-<time>/`.
+4. Creates the new filters next to the old ones, checks that FRR has them completely, moves each session to its new
+   filter in one step, then lets
    `frr-reload.py` apply the rest. Sessions that did not change stay up.
 5. Watches for at least `frr_health_settle` (45 s) and at most `frr_health_wait` (120 s). Every session and OSPF
    adjacency that was up and is still configured must be up. Ansible must then still reach the router.
 6. Only now writes `/etc/frr/frr.conf`. A reboot before this point loads the old config.
 
 If anything fails, the router puts the old config back by itself, even when Ansible has lost it, and the rollout
-stops. Sessions that were not up before do not fail a deploy; they are listed at the end.
+stops. That includes a full disk, and a deploy process that is killed: a second process waits for that and undoes the
+change. Sessions that were not up before do not fail a deploy; they are listed at the end.
 
-By hand, on the router: `bgp-auto-frr plan|apply|rollback --help`. If a run was killed half way, the next one
-refuses and names the backup to restore with `bgp-auto-frr rollback`.
+By hand, on the router: `bgp-auto-frr plan|apply|rollback --help`. If the router itself went down half way, FRR
+starts with the old config, and the next run refuses and names the backup to restore with `bgp-auto-frr rollback`.
 
 ## What is refused
 
 | Situation | To go on |
 |---|---|
 | A BGP session on the router that NetBox does not know. Each one is named | Add it to NetBox (status `offline` if it should go), or `allow_unmanaged_removal=true` |
+| A session that also carries another address family (say IPv6 routes over an IPv4 session). NetBox sessions have one | Make it two sessions, or `allow_unmanaged_removal=true` |
 | Other config that bgp_auto did not write (static routes, interface addresses, VRFs, ...) | Put the lines in `frr_extra_config`, or `allow_unmanaged_removal=true` |
 | A NetBox session that is now in a hand-written peer-group. FRR resets it when it leaves the group | `frr_allow_peer_group_conversion=true` |
 | `/etc/frr/daemons` needs a change (a daemon, or `-M rpki` for bgpd) while FRR is in use | `frr_allow_restart=true`; every session drops |
@@ -56,7 +62,10 @@ would log passwords.
 * `bgp ebgp-requires-policy` is always on: an eBGP session without filters exchanges nothing.
 * `no bgp default ipv4-unicast` is set, and `activate` is the last line of each session, after both filters.
 * Filter names carry a hash of their content (`IMP_tr_vultr_v4-2b3a7838`). A changed filter is a new one, so a filter
-  is never edited while it is in use.
+  is never edited while it is in use. Filters in `frr_extra_config` have no hash and are edited in place.
+* A rollback first completes old filters that were already partly deleted, then moves sessions to them.
+* When a hand-written router is taken over, its prefixes stay announced: they get their origin tag and the new blackhole
+  route before the sessions get filters that need them.
 
 ## BIRD rule by rule
 
@@ -126,7 +135,7 @@ up as on BIRD routers. There is no FRR metrics exporter yet: Prometheus gets nod
 
 ## Tests
 
-`tests/test_frr.py` runs with `tests/run_tests.sh`. The live test takes about 12 minutes and needs root:
+`tests/test_frr.py` runs with `tests/run_tests.sh`. The live test takes about 16 minutes and needs root:
 
 ```
 apt install frr frr-pythontools frr-rpki-rtrlib bird2 ansible-core
@@ -136,7 +145,7 @@ sudo tests/frr/live_test.py -v
 It builds two copies of the network in namespaces, one router on BIRD and one on FRR from the same data, with a BIRD
 process per neighbor. Every neighbor announces good and bad routes; what each router accepts and announces is compared
 route by route, with path, local-pref and communities. The real playbook then runs against the FRR router: first
-deploy, no change, new session, bad password, unknown sessions, killed runs, password rotation. Set
+deploy, no change, new session, bad password, unknown sessions, killed runs, a full disk, password rotation. Set
 `FRR_TEST_RPKI_DIR` to use FRR modules from another directory, for example an unpacked package.
 
 Not covered: systemd (`systemctl` is a stub), package installation, SSH, real GRE tunnels (veth pairs with the same

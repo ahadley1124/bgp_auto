@@ -596,7 +596,7 @@ class Renderer(object):
         bgp, statics = self.bgp()
         lists = self.pol.dump(("prefix-list", "as-path", "community"))
         maps = self.pol.dump(("route-map",))
-        out = ["! FRR config for %s (%s), written by bgp_auto. Edit NetBox, not this file." % (node["name"], node["role"]),
+        out = ["! FRR config for %s (%s), written by bgp_auto. Edit NetBox, not this file." % (_text(node["name"]), node["role"]),
                "frr defaults traditional", "service integrated-vtysh-config", "!"]
         # Order matters on the first load: filters exist before any session that uses them.
         out += lists + ["!"] + maps + self.rtr() + statics + ["!"] + self.bfd() + self.ospf() + bgp

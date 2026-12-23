@@ -107,7 +107,8 @@
         - name: Start applying
           ansible.builtin.command:
             argv: "{{ [frr_deploy_bin, 'apply', frr_staging.path ~ '/frr.conf', '--run', frr_run, '--confirm-wait', frr_confirm_wait | string] + frr_tool_args }}"
-          async: "{{ 3 * (frr_health_wait | int) + (frr_confirm_wait | int) + 300 }}"
+          # Far more than it needs: at this limit Ansible kills it, and only the guard process is left to undo the change.
+          async: "{{ 6 * (frr_health_wait | int) + (frr_confirm_wait | int) + 3600 }}"
           poll: 0
           changed_when: true
 
