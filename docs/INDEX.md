@@ -193,6 +193,7 @@ NetBox Device Custom Fields:
 docs/
 ├── INDEX.md (this file)               ← Start here
 ├── ARCHITECTURE.md                    ← How it works
+├── DISCOVERY.md                       ← What a router already runs, and adopting it
 ├── NETBOX_SETUP.md                    ← Setup guide
 ├── ROLE_DOCUMENTATION.md              ← Deep dive
 └── WORKFLOW_GUIDE.md                  ← Step-by-step tasks

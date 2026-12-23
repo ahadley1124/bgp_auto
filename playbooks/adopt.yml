@@ -1,0 +1,57 @@
+---
+# Write the approved entries of a router's plan to NetBox. The router is read again first; if it or
+# NetBox changed since the plan was made, nothing is written. The router itself is never changed.
+#
+#   1. playbooks/discover.yml writes .cache/discovery/<host>.plan.json
+#   2. set "approved": true on the entries you want
+#   3. ansible-playbook -i inventory/netbox.yml playbooks/adopt.yml --become -e device_name=vultr-1
+#      shows what would be written; add -e adopt_write=true to write it
+#
+# adopt_asn_rir=<slug>  file ASN objects that do not exist yet under this RIR (default: stop instead)
+
+- name: Adopt
+  hosts: "{{ device_name | default('all') }}"
+  gather_facts: false
+  serial: 1
+  tasks:
+    - name: Is there a plan for this router?
+      ansible.builtin.stat:
+        path: "{{ adopt_plan }}"
+      register: adopt_plan_file
+      delegate_to: localhost
+      vars:
+        ansible_connection: local      # also when localhost is written in the inventory
+      become: false
+
+    - name: Read the router again (read-only)
+      ansible.builtin.include_role:
+        name: router_discovery
+        tasks_from: collect.yml
+      when: adopt_plan_file.stat.exists
+
+    - name: Write the approved entries to NetBox
+      ansible.builtin.command:
+        argv: >-
+          {{ [ansible_playbook_python, '-m', 'discovery', 'apply',
+              '--router', (adopt_dir | realpath) ~ '/' ~ inventory_hostname ~ '.json',
+              '--plan', adopt_plan | realpath,
+              '--policy', (playbook_dir ~ '/../group_vars/all.yml') | realpath,
+              '--log', (adopt_dir | realpath) ~ '/adopt.log']
+             + (['--asn-rir', adopt_asn_rir] if adopt_asn_rir | default('') else [])
+             + (['--write'] if adopt_write | default(false) | bool and not ansible_check_mode else []) }}
+        chdir: "{{ playbook_dir }}/.."
+      register: adopt_run
+      delegate_to: localhost
+      vars:
+        ansible_connection: local      # also when localhost is written in the inventory
+      become: false
+      check_mode: false
+      changed_when: "'Wrote 0 ' not in adopt_run.stdout and 'Wrote ' in adopt_run.stdout"
+      when: adopt_plan_file.stat.exists
+
+    - name: Result
+      ansible.builtin.debug:
+        msg: "{{ adopt_run.stdout_lines if adopt_plan_file.stat.exists else 'no plan for this router, run playbooks/discover.yml first' }}"
+  vars:
+    adopt_dir: "{{ discovery_out_dir | default(playbook_dir ~ '/../.cache/discovery') }}"
+    adopt_plan: "{{ adopt_dir }}/{{ inventory_hostname }}.plan.json"

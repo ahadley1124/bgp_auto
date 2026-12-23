@@ -1,0 +1,41 @@
+---
+- name: Collect
+  ansible.builtin.include_tasks: collect.yml
+
+- name: Which routing daemon
+  ansible.builtin.debug:
+    msg: "{{ routing_daemon_detected }}: {{ discovery_data.detection.message }}"
+
+- name: Compare with NetBox and write the plan
+  ansible.builtin.command:
+    argv:
+      - "{{ ansible_playbook_python }}"
+      - -m
+      - discovery
+      - compare
+      - --router
+      - "{{ discovery_out_dir | realpath }}/{{ inventory_hostname }}.json"
+      - --policy
+      - "{{ discovery_policy_file | realpath }}"
+      - --report
+      - "{{ discovery_out_dir | realpath }}/{{ inventory_hostname }}.txt"
+      - --json-out
+      - "{{ discovery_out_dir | realpath }}/{{ inventory_hostname }}.compare.json"
+      - --plan
+      - "{{ discovery_out_dir | realpath }}/{{ inventory_hostname }}.plan.json"
+    chdir: "{{ playbook_dir }}/.."
+  register: discovery_compare_run
+  delegate_to: localhost
+  vars:
+    ansible_connection: local      # also when localhost is written in the inventory
+  become: false
+  check_mode: false
+  changed_when: false
+  # 0 matches, 2 differences, 3 no single daemon, 4 matches but part of the config was not understood
+  failed_when: discovery_compare_run.rc not in [0, 2, 3, 4]
+  when: discovery_compare | bool
+
+- name: Report
+  ansible.builtin.debug:
+    msg: "{{ discovery_compare_run.stdout_lines }}"
+  when: discovery_compare | bool

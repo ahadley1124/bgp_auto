@@ -1,0 +1,25 @@
+---
+# Find out what is already on each router and how it differs from NetBox. Changes nothing, on the
+# router or in NetBox. Results go to .cache/discovery (see docs/DISCOVERY.md).
+#
+#   ansible-playbook -i inventory/netbox.yml playbooks/discover.yml --become
+#   ansible-playbook -i inventory/netbox.yml playbooks/discover.yml --become -e device_name=vultr-1
+#   ... -e discovery_strict=true    fail when a router differs from NetBox (for scheduled checks)
+#   ... -e discovery_compare=false  only look at the routers, NetBox is not asked
+
+- name: Discover
+  hosts: "{{ device_name | default('all') }}"
+  gather_facts: false
+  tasks:
+    - name: Discover this router
+      ansible.builtin.include_role:
+        name: router_discovery
+      when: inventory_hostname != 'localhost' or discovery_localhost | default(false) | bool
+
+    - name: Fail on differences when asked to
+      ansible.builtin.fail:
+        msg: "{{ inventory_hostname }} is not in line with NetBox (code {{ discovery_compare_run.rc }}, see the report)"
+      when:
+        - discovery_strict | default(false) | bool
+        - discovery_compare_run is defined
+        - discovery_compare_run.rc | default(0) != 0

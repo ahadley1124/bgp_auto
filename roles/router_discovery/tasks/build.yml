@@ -1,0 +1,27 @@
+---
+# One file with the discovery package. The script module copies it to the router, runs it and
+# deletes it again; nothing is installed there.
+- name: Create the results directory
+  ansible.builtin.file:
+    path: "{{ discovery_out_dir }}"
+    state: directory
+    mode: "0700"
+  delegate_to: localhost
+  vars:
+    ansible_connection: local      # also when localhost is written in the inventory
+  become: false
+  run_once: true
+  check_mode: false
+  changed_when: false
+
+- name: Pack the discovery package
+  ansible.builtin.command:
+    argv: ["{{ ansible_playbook_python }}", -m, discovery, build, "{{ discovery_out_dir | realpath }}/discovery.pyz"]
+    chdir: "{{ playbook_dir }}/.."
+  delegate_to: localhost
+  vars:
+    ansible_connection: local      # also when localhost is written in the inventory
+  become: false
+  run_once: true
+  check_mode: false
+  changed_when: false

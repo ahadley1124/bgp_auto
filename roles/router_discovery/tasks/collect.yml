@@ -1,0 +1,33 @@
+---
+# Read-only on the router. Sets routing_daemon_detected and leaves <host>.json on the controller.
+- name: Pack the discovery package
+  ansible.builtin.include_tasks: build.yml
+
+- name: Look at the router (read-only)
+  ansible.builtin.script:
+    cmd: >-
+      {{ discovery_out_dir | realpath }}/discovery.pyz collect --compact --device {{ inventory_hostname | quote }}
+      {{ '--same-netns' if discovery_same_netns | bool else '' }}
+      {{ ('--socket ' ~ (discovery_socket | quote)) if discovery_socket else '' }}
+    executable: "{{ discovery_python }}"
+  register: discovery_run
+  changed_when: false
+  check_mode: false
+  failed_when: discovery_run.rc not in [0, 3]
+
+- name: Keep what was found as host variables
+  ansible.builtin.set_fact:
+    discovery_data: "{{ discovery_run.stdout | from_json }}"
+    routing_daemon_detected: "{{ (discovery_run.stdout | from_json).detection.routing_daemon_detected }}"
+
+- name: Save it on the controller
+  ansible.builtin.copy:
+    content: "{{ discovery_data | to_nice_json }}\n"
+    dest: "{{ discovery_out_dir }}/{{ inventory_hostname }}.json"
+    mode: "0600"
+  delegate_to: localhost
+  vars:
+    ansible_connection: local      # also when localhost is written in the inventory
+  become: false
+  check_mode: false
+  changed_when: false

@@ -42,3 +42,5 @@ jobs:
         run: ansible-playbook --syntax-check -i localhost, playbooks/deploy.yml
       - name: Validate playbook syntax (validate.yml)
         run: ansible-playbook --syntax-check -i localhost, playbooks/validate.yml
+      - name: Validate playbook syntax (discover.yml, adopt.yml)
+        run: ansible-playbook --syntax-check -i localhost, playbooks/discover.yml playbooks/adopt.yml

@@ -59,6 +59,7 @@ ansible-playbook -i inventory/netbox.yml playbooks/deploy.yml --become -vvv
 - **[Architecture](docs/ARCHITECTURE.md)** — How the system works end-to-end
 - **[NetBox Setup Guide](docs/NETBOX_SETUP.md)** — Create and configure NetBox objects for each peer
 - **[Role Documentation](docs/ROLE_DOCUMENTATION.md)** — Detailed breakdown of each Ansible role
+- **[Router Discovery](docs/DISCOVERY.md)** — See what a router already runs, compare it with NetBox, adopt what you approve
 - **[Workflow Guide](docs/WORKFLOW_GUIDE.md)** — Step-by-step instructions to add new peers
 
 ## Project Structure
@@ -68,6 +69,9 @@ ansible-playbook -i inventory/netbox.yml playbooks/deploy.yml --become -vvv
 ├── group_vars/all.yml         # Global variables (BGP AS, GRE settings, etc.)
 ├── inventory/netbox.yml       # NetBox dynamic inventory plugin config
 ├── playbooks/deploy.yml       # Main deployment playbook
+├── playbooks/discover.yml     # Read-only: what is on each router, and how it differs from NetBox
+├── playbooks/adopt.yml        # Write approved findings to NetBox
+├── discovery/                 # The code behind discover.yml and adopt.yml
 ├── roles/
 │   ├── bird/                  # iBGP/OSPF/BFD configuration
 │   └── gre/                   # GRE tunnel configuration

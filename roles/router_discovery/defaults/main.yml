@@ -1,0 +1,19 @@
+---
+# Results on the controller: <host>.json, <host>.txt, <host>.compare.json, <host>.plan.json
+discovery_out_dir: "{{ playbook_dir }}/../.cache/discovery"
+
+# Where the session classes come from (transit_asns, session_class_asns).
+discovery_policy_file: "{{ playbook_dir }}/../group_vars/all.yml"
+
+# Compare with NetBox (needs NETBOX_URL and NETBOX_TOKEN). false = only look at the router.
+discovery_compare: true
+
+# Only look at daemons in the network namespace Ansible lands in. Use it when BIRD and FRR
+# run side by side in different namespaces.
+discovery_same_netns: false
+
+# BIRD control socket, only when it is in an unusual place and cannot be read from the process.
+discovery_socket: ""
+
+# Python on the router.
+discovery_python: python3
