@@ -177,7 +177,8 @@ class Settings(unittest.TestCase):
         ok = {"netbox": {"url": "https://netbox.example.com"}, "data_dir": self.dir}
         config.Config(ok, "x", "x")
         for change in ({"data_dir": os.path.join(ROOT, "backups")}, {"netbox": {"url": "http://netbox.example.com"}}, {"netbox": {"url": "https://CHANGE-ME"}}, {"site": {"cluster": "c"}, "vms": {"bridge": "CHANGE-ME"}},
-                       {"nets": {}}, {"sessions": {"mode": "on"}}, {"sessions": {"max_per_run": "2"}}, {"vms": {"ssh_key": []}},
+                       {"nets": {}}, {"sessions": {"mode": "on"}}, {"sessions": {"max_per_run": "2"}}, {"vms": {"ssh_key": []}}, {"sessions": {"ansible_vars": {"frr_allow_untested_version": True}}},
+                       {"sessions": {"ansible_vars": {"allow_unmanaged_removal": False}}},
                        {"netbox": {"url": "https://x", "token": "fixture token with spaces"}}):
             with self.assertRaises(Stop, msg=str(change)):
                 config.Config(dict(ok, **change), "x", "x")

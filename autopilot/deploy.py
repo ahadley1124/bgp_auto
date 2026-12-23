@@ -17,7 +17,7 @@ class DeployError(Exception):
 
 
 class Deployer(object):
-    """plan(raw, irr, policy) -> {state, changed, removes, resets, diff, error}; apply(raw, irr, policy) raises DeployError."""
+    """plan(raw, irr, policy) -> {state, changed, removes, resets, diff, error}; apply(raw, irr, policy) -> the FRR role's own verdict, or DeployError."""
 
     def __init__(self, cfg, say=print, timeout=2400):
         self.cfg, self.say, self.timeout = cfg, say, timeout
@@ -72,9 +72,13 @@ class Deployer(object):
         return got
 
     def apply(self, raw, irr, policy):
-        code, out, _ = self._run("deploy.yml", raw, irr, policy, lambda tmp: {}, ["--tags", "frr"])
+        code, out, got = self._run("autopilot_apply.yml", raw, irr, policy, lambda tmp: {"autopilot_result": os.path.join(tmp, "result.json")}, ["--tags", "frr"])
         if code:
             raise DeployError(reason(out))
+        # The role watches sessions and routes, and decides whether the change stays. Nothing else counts as success.
+        if not got or got.get("state") not in ("applied", "unchanged"):
+            raise DeployError("the deploy ended without a healthy result from the router (%s)" % (got or {}).get("state", "none"))
+        return got
 
 
 def reason(out):

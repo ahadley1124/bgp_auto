@@ -196,6 +196,8 @@ class Live(unittest.TestCase):
         new = graph.Graph(export.snapshot(self.nb))
         diff = {}
         for k in want:
+            if k.startswith("dcim/cable-terminations/"):
+                continue            # made by NetBox together with the cable, which is compared
             m = r2.map.get(k)
             self.assertIsNotNone(m, k)
             a, b = graph.canonical(old.obj[k]), graph.canonical(new.obj[m])

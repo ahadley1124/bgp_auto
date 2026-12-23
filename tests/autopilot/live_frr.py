@@ -107,13 +107,27 @@ class LiveFrr(unittest.TestCase):
         text = self.F.vtysh("show running-config")
         return {s[0] for s in lab.SESSIONS if "neighbor %s remote-as" % s[2] in text}
 
+    def test_0_untested_frr_version_is_refused(self):
+        self.assertTrue(self.up(*self.start))
+        d = os.path.join(self.tmp, "otherfrr")
+        os.makedirs(d)
+        lab.write(os.path.join(d, "vtysh"), "#!/bin/sh\ncase \"$*\" in *'show version'*) echo 'FRRouting 9.9.1 (fixture).' ;; *) exec /usr/bin/vtysh \"$@\" ;; esac\n", 0o755)
+        v = self.cfg.sessions["ansible_vars"]
+        v["frr_bin_dir"] = d
+        try:
+            self.ready("cust")
+            self.tick()
+            self.assertIn("this is FRR 9.9", self.tick(1))
+        finally:
+            del v["frr_bin_dir"]
+        self.assertEqual(self.neighbors(), self.start)
+
     def test_1_new_customer_comes_up_and_the_others_do_not_notice(self):
         self.assertTrue(self.up(*self.start))
         before = self.F.counters()
         self.assertEqual(self.neighbors(), self.start)
-        self.ready("cust")
-        self.tick()
-        self.tick()
+        text = self.tick()          # ready since the test before; the failure there made it wait
+        self.assertRegex(text, r"session cust .*(up, \d+ routes accepted|not up)")
         self.assertEqual(self.neighbors(), self.start | {"cust"}, "irr_filter is off, but an import list replaces it")
         self.assertTrue(self.up("cust"))
         after = self.F.counters()

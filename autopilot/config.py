@@ -27,6 +27,11 @@ DEFAULTS = {
 }
 
 
+# Switches that take a safety check out of the deploy. A person may use them by hand; the timer never does.
+BY_HAND_ONLY = ("frr_allow_untested_version", "allow_unmanaged_removal", "frr_allow_peer_group_conversion", "frr_allow_restart", "bgp_limit",
+                "device_name", "bgp_policy")
+
+
 class Config(object):
     def __init__(self, data, name, path):
         self.name, self.file = name, path
@@ -51,6 +56,9 @@ class Config(object):
         for section in ("sessions", "vms"):
             if getattr(self, section)["mode"] not in (OBSERVE, WRITE):
                 raise Stop("%s: %s.mode must be %s or %s" % (path, section, OBSERVE, WRITE))
+        no = sorted(set(BY_HAND_ONLY) & set(self.sessions["ansible_vars"]))
+        if no or any(k.startswith("netbox_model_") for k in self.sessions["ansible_vars"]):
+            raise Stop("%s: not allowed in sessions.ansible_vars: %s" % (path, ", ".join(no) or "netbox_model_*"))
         self.data_dir = os.path.abspath(data.get("data_dir") or os.path.join(DATA_DIR, name))
         self.credentials_dir = data.get("credentials_dir") or os.path.join(CONFIG_DIR, "credentials")
         if os.path.commonpath([os.path.realpath(self.data_dir), os.path.realpath(ROOT)]) == os.path.realpath(ROOT):

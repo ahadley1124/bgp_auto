@@ -43,4 +43,4 @@ jobs:
       - name: Validate playbook syntax (validate.yml)
         run: ansible-playbook --syntax-check -i localhost, playbooks/validate.yml
       - name: Validate playbook syntax (autopilot)
-        run: ansible-playbook --syntax-check -i localhost, playbooks/autopilot_plan.yml playbooks/autopilot_install.yml
+        run: ansible-playbook --syntax-check -i localhost, playbooks/autopilot_plan.yml playbooks/autopilot_apply.yml playbooks/autopilot_install.yml

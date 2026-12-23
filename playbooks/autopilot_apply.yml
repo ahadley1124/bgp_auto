@@ -1,0 +1,18 @@
+---
+# The normal deploy, followed by handing the FRR role's own verdict to the autopilot. Used with --tags frr.
+# When the deploy fails or is rolled back it stops there, and there is no result.
+- name: Deploy
+  ansible.builtin.import_playbook: deploy.yml
+
+- name: Hand over the result
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  become: false
+  tags: frr
+  tasks:
+    - name: Result of the FRR role
+      ansible.builtin.copy:
+        dest: "{{ autopilot_result }}"
+        mode: "0600"
+        content: "{{ hostvars[bgp_limit].frr_result | default({}) | to_json }}"

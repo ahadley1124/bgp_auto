@@ -535,6 +535,7 @@ class FakeRouter(object):
 
     def __init__(self, cfg):
         self.cfg, self.running, self.applied, self.broken, self.crash = cfg, None, [], None, None
+        self.health = {}
 
     def render(self, raw, irr, policy):
         from autopilot import model
@@ -567,3 +568,4 @@ class FakeRouter(object):
         self.applied.append(sorted(new))
         if self.crash == "after":
             raise KeyboardInterrupt()
+        return dict({"state": "applied", "reset": [], "down": [], "received": {}}, **self.health)

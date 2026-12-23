@@ -405,9 +405,11 @@ class Sessions(object):
 
     def router_is_as_expected(self, base):
         got = self.dep.plan(base["raw"], base["irr"], base["policy"])
+        if got["state"] == "failed":
+            raise DeployError(got.get("error") or "the router could not be compared")
         if got["state"] != "planned" or got["changed"]:
             raise DeployError("the router differs from what was deployed last, so nothing is changed. Someone edited it by hand, or bgp_auto itself "
-                              "changed. Deploy by hand, then run `autopilot baseline`. Difference: %s" % (got.get("error") or got.get("diff") or "")[:600])
+                              "changed. Deploy by hand, then run `autopilot baseline`. Details: %s" % (got.get("error") or got.get("diff") or "")[:600])
 
     def still_the_same(self, i, cur):
         """NetBox may have been edited since this run read it."""
@@ -452,14 +454,30 @@ class Sessions(object):
             self.state.d["inflight"] = {"raw": raw, "irr": irr, "policy": policy, "irr_at": irr_at, "key": key}
             self.state.save()
             audit(self.cfg, "deploying", item=key, kind=kind, router=self.node, diff=got.get("diff"))
-            self.dep.apply(raw, irr, policy)
+            health = self.dep.apply(raw, irr, policy)
             after = self.dep.plan(raw, irr, policy)
             if after["state"] != "planned" or after["changed"]:
                 raise DeployError("the deploy ended, but the router does not run the new config")
+            self.look_at(health, view.sessions[i] if kind == "add" else None, gone)
         self.save_baseline(raw, irr, policy, irr_at)
         self.state.d["inflight"] = None
-        audit(self.cfg, "deployed", item=key, kind=kind, router=self.node)
+        audit(self.cfg, "deployed", item=key, kind=kind, router=self.node, health={k: health.get(k) for k in ("state", "reset", "down", "received")}
+              if got["changed"] else None)
         return self.baseline()
+
+    def look_at(self, health, new, touched):
+        """The role kept the change. Say what happened to the sessions, and alert when an old one paid for it."""
+        mine = {new["remote_address"]} if new else set(touched)
+        hurt = ["%s was reset" % n for n in health.get("reset") or [] if n not in mine]
+        for n, (was, now) in sorted((health.get("received") or {}).items()):
+            if n not in mine and was >= 10 and now * 2 < was:
+                hurt.append("%s went from %d to %d routes" % (n, was, now))
+        if hurt:
+            self.alerts.append("%s: the change stayed, but look at these sessions: %s" % (self.node, "; ".join(hurt)))
+        if new:
+            up = new["remote_address"] not in (health.get("down") or [])
+            routes = (health.get("received") or {}).get(new["remote_address"], [0, 0])[1]
+            self.say("%s: %s" % (title(new), "up, %d routes accepted" % routes if up else "configured, but not up. The other side may not be ready"))
 
     def settle_inflight(self, base, old):
         """A run ended in the middle of a deploy, or the deploy failed: ask the router which config it kept."""

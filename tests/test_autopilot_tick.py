@@ -175,6 +175,15 @@ class NewSessions(Base):
         self.assertEqual(len(p), 8, json.dumps(p, indent=1))
         self.assertFalse(any(x["can_approve"] for x in p.values()))
 
+    def test_the_roles_health_result_is_reported(self):
+        fakes.session(self.nb, "cust", "192.0.2.80", 64498)
+        self.router.health = {"down": ["192.0.2.80"], "received": {"192.0.2.77": [900, 12]}}
+        self.tick()
+        text = self.tick(1, 600)
+        self.assertIn("not up", text)
+        self.assertIn("192.0.2.77 went from 900 to 12 routes", text)
+        self.assertEqual(self.pending(), {})
+
     def test_limit_per_run(self):
         for i in range(5):
             fakes.session(self.nb, "c%d" % i, "192.0.2.%d" % (100 + i), 64500 + i)
