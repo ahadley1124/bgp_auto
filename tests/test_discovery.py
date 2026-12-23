@@ -15,7 +15,7 @@ from discovery.redact import MASK, Secrets
 from discovery.report import report
 import discovery_lab as lab
 
-KINDS = ("bird2", "bird3", "frr")
+KINDS = ("bird2", "bird3", "frr", "pve")
 NOW = datetime.datetime(2026, 12, 1, tzinfo=datetime.timezone.utc)
 BIN = ("/usr/sbin/bird",)
 UP2 = {"birdc -r -s /run/bird/bird.ctl show status": (0, "BIRD 2.14 ready.\nAccess restricted\nBIRD 2.14\nRouter ID is 1.1.1.1\n", ""),
@@ -47,7 +47,8 @@ class Detection(unittest.TestCase):
         return r
 
     def test_recorded_routers(self):
-        for kind, want in (("bird2", ("bird", 2, "2.14")), ("bird3", ("bird", 3, "3.1.8")), ("frr", ("frr", 8, "8.4.4"))):
+        for kind, want in (("bird2", ("bird", 2, "2.14")), ("bird3", ("bird", 3, "3.1.8")), ("frr", ("frr", 8, "8.4.4")),
+                           ("pve", ("frr", 10, "10.6.1"))):
             r = detect(Replay(recording(kind)), same_netns=True)
             self.assertEqual((r["daemon"], r["major"], r["version"]), want)
             self.assertEqual(r["routing_daemon_detected"], want[0])
@@ -131,7 +132,7 @@ class Collected(unittest.TestCase):
             for addr, want in lab.EXPECT.items():
                 s = session(doc, addr)
                 self.assertEqual(classify(s, cfg)["kind"], want["kind"], (kind, addr))
-                for text in want["carried"]:
+                for text in want["carried"] if kind != "pve" else []:
                     self.assertIn(text, s["carried_by"]["text"], (kind, addr))
                 self.assertEqual(val(s, "auth")["configured"], want["auth"], (kind, addr))
                 self.assertEqual(val(s, "peer_as"), want["peer_as"])
@@ -174,7 +175,7 @@ class Collected(unittest.TestCase):
     def test_secret_repeated_in_a_description(self):
         log = recording("bird2")
         key = next(k for k in log["run"] if k.endswith("show protocols all"))
-        log["run"][key][1] = log["run"][key][1].replace("Vultr ORD v4", "pw is fixture-vultr-pass")
+        log["run"][key][1] = log["run"][key][1].replace("Example transit v4", "pw is fixture-transit-pass")
         doc = collect(Replay(log), same_netns=True)
         self.assertEqual(val(session(doc, "169.254.169.254"), "description"), "pw is " + MASK)
 
@@ -214,11 +215,11 @@ class Collected(unittest.TestCase):
     def test_config_changed_but_not_loaded(self):
         log = recording("bird2")
         log["read"]["/etc/bird/peers.d/10-transit.conf"] = log["read"]["/etc/bird/peers.d/10-transit.conf"].replace(
-            "neighbor 169.254.169.254 as VULTR_AS", "neighbor 169.254.169.254 as 64999")
+            "neighbor 169.254.169.254 as UP_AS", "neighbor 169.254.169.254 as 64502")
         log["read"]["/etc/bird/peers.d/30-inside.conf"] += "protocol bgp fresh { local as OWN; neighbor 192.0.2.9 as 65000; ipv4 { import none; export none; }; }\n"
         doc = collect(Replay(log), same_netns=True)
-        self.assertEqual(val(session(doc, "169.254.169.254"), "peer_as"), 64515, "the running daemon wins")
-        self.assertTrue(any("64999" in w for w in doc["warnings"]))
+        self.assertEqual(val(session(doc, "169.254.169.254"), "peer_as"), 64496, "the running daemon wins")
+        self.assertTrue(any("64502" in w for w in doc["warnings"]))
         self.assertTrue(any("fresh" in w and "not reloaded" in w for w in doc["warnings"]))
 
     def test_frr_session_that_was_never_saved(self):
@@ -227,6 +228,78 @@ class Collected(unittest.TestCase):
         log["read"]["/etc/frr/dl-frr/frr.conf"] = "\n".join(l for l in conf.splitlines() if "10.255.9.1" not in l)
         doc = collect(Replay(log), same_netns=True)
         self.assertIn("restart would lose it", session(doc, "10.255.9.1")["defined_in"]["unknown"])
+
+
+class ProxmoxNode(unittest.TestCase):
+    """FRR 10.6.1 from Proxmox, with vmbr bridges."""
+
+    def test_carriers(self):
+        doc = collect(Replay(recording("pve")), same_netns=True)
+        self.assertEqual(session(doc, "169.254.169.254")["carried_by"]["text"],
+                         "a manual route 169.254.169.254 via 198.51.100.1, bridge vmbr0 (port wan)")
+        self.assertEqual(session(doc, "203.0.113.1")["carried_by"]["text"],
+                         "VLAN 100 on bridge vmbr1 (port ix, 1 guest port) (vmbr1.100)")
+        self.assertIn("over bridge vmbr0", session(doc, "10.255.9.1")["carried_by"]["text"])
+        self.assertTrue(doc["host"]["proxmox"])
+        self.assertIn("SDN does not manage FRR", report(doc))
+        vmbr0 = next(i for i in doc["interfaces"] if i["name"] == "vmbr0")
+        self.assertEqual(vmbr0["configured_in"]["file"], "/etc/network/interfaces")
+
+    def test_sdn(self):
+        for path, text in (("/etc/pve/sdn/controllers.cfg", "evpn: core\n\tasn 65000\n"), ("/etc/frr/frr.conf.local", "x"),
+                           ("/etc/pve/sdn/fabrics.cfg", "ospf: under\n")):
+            log = recording("pve")
+            log["read"][path] = text
+            log["exists"][path] = True
+            doc = collect(Replay(log), same_netns=True)
+            self.assertTrue(doc["host"]["sdn"]["writes_frr_conf"], path)
+            self.assertIn("overwritten", doc["warnings"][0])
+            self.assertIn("!! PROXMOX SDN WRITES frr.conf", report(doc))
+        log = recording("pve")
+        log["read"]["/etc/pve/sdn/zones.cfg"] = "simple: lan\n"
+        log["exists"]["/etc/pve/sdn/zones.cfg"] = True
+        info = collect(Replay(log), same_netns=True)["host"]["sdn"]
+        self.assertEqual((info["writes_frr_conf"], info["zones"]), (False, ["simple lan"]), "a plain zone does not touch FRR")
+
+    def test_interfaces_file(self):
+        from discovery.hostinfo import host_info
+        info, bad = host_info(fake_host({"/etc/network/interfaces": "auto vmbr0\niface vmbr0 inet static\n address 192.0.2.1/24\n"
+                                         " bridge-ports \\\n  eno1 eno2\n post-up wg set wg0 private-key fixture-hook\nwobble fixture-odd\n"
+                                         "source /etc/network/interfaces\nstray fixture-stray\n"}))
+        self.assertEqual(info["configured_interfaces"]["vmbr0"], {"file": "/etc/network/interfaces", "line": 2, "not_shown": 2,
+                         "options": ["address 192.0.2.1/24", "bridge-ports eno1 eno2"]})
+        self.assertEqual(bad[0]["line"], 9)
+        self.assertNotIn("fixture", json.dumps([info, bad]))
+
+
+class Look(unittest.TestCase):
+    def test_policy_without_yaml(self):
+        """A router without PyYAML must read the same rules."""
+        path = os.path.join(lab.ROOT, "group_vars", "all.yml")
+        with open(path) as f:
+            mine = cli._policy_without_yaml(f.read())
+        try:
+            import yaml
+        except ImportError:
+            self.skipTest("no PyYAML")
+        with open(path) as f:
+            real = yaml.safe_load(f)["bgp_policy"]
+        self.assertEqual(mine, {k: real[k] for k in ("transit_asns", "session_class_asns")})
+
+    def test_the_report_file_is_also_the_data(self):
+        doc = collect(Replay(recording("frr")), same_netns=True)
+        with tempfile.TemporaryDirectory() as d:
+            with open(d + "/r.txt", "w") as f:
+                f.write(report(doc) + "\n" + cli.MARKER + json.dumps(doc))
+            self.assertEqual(cli._router(d + "/r.txt"), json.loads(json.dumps(doc)))
+
+    def test_nothing_lands_in_the_repository_unnoticed(self):
+        self.assertIn("git repository", cli.in_git(os.path.join(lab.ROOT, "x.txt")))
+        with tempfile.TemporaryDirectory() as d:
+            self.assertIsNone(cli.in_git(d + "/x.txt"))
+        with open(os.path.join(lab.ROOT, "roles", "router_discovery", "defaults", "main.yml")) as f:
+            line = next(l for l in f if l.startswith("discovery_out_dir:"))
+        self.assertNotIn("playbook_dir", line)
 
 
 class BirdParser(unittest.TestCase):
@@ -241,12 +314,12 @@ class BirdParser(unittest.TestCase):
         return {k: v[0] for k, v in r["opts"].items()}, r
 
     def test_templates_and_constants(self):
-        c, _ = self.load("""define ME = 17290; define BASE = 64000; define PEER = 192.0.2.1;
+        c, _ = self.load("""define ME = 64500; define BASE = 64000; define PEER = 192.0.2.1;
           template bgp a { local as ME; multihop; bfd on; ipv4 { import none; export none; receive limit 10; }; }
           template bgp b from a { multihop 3; ipv4 { import all; }; }
           protocol bgp x from b { neighbor PEER as (BASE + 5 * 2); bfd off; }""")
         o, r = self.opts(c, "x")
-        self.assertEqual((o["local_as"], o["peer_as"], o["peer_address"], o["multihop"], o["bfd"]), (17290, 64010, "192.0.2.1", 3, False))
+        self.assertEqual((o["local_as"], o["peer_as"], o["peer_address"], o["multihop"], o["bfd"]), (64500, 64010, "192.0.2.1", 3, False))
         self.assertEqual(r["channels"]["ipv4"]["import"][0], {"kind": "all"})
         self.assertEqual(r["channels"]["ipv4"]["receive_limit"][0]["limit"], 10)
         self.assertEqual([t["name"] for t in r["templates"]], ["a", "b"])
@@ -295,6 +368,11 @@ class BirdParser(unittest.TestCase):
                    for x in ((2, "fixture-1", "old-1"), (2, "fixture-2", "old-2"), (3, "fixture-1", "old-1"))]
         self.assertEqual(a, b)
         self.assertNotEqual(a, c)
+
+    def test_debug_and_log_lists(self):
+        c, _ = self.load('log "/x" { info, remote };\ndebug protocols { states, routes };\nprotocol bgp x { debug { events }; neighbor 192.0.2.1 as 2; }')
+        self.assertEqual(self.opts(c, "x")[0]["peer_as"], 2)
+        self.assertEqual(c.unparsed, [])
 
     def test_prefix_sets_do_not_look_like_blocks(self):
         c, _ = self.load("define S = [ 10.0.0.0/8{16,24}, 2001:db8::/32+ ];\nfilter f { if net ~ [ 1.0.0.0/8{8,24} ] then accept; reject; }\n"
@@ -371,13 +449,13 @@ class Linux(unittest.TestCase):
 
 
 class Classification(unittest.TestCase):
-    def s(self, asn, role=None, local=17290):
+    def s(self, asn, role=None, local=64500):
         return {"peer_as": fact(asn, "t") if asn else unknown("t"), "local_as": fact(local, "t"),
                 "peer_address": fact("192.0.2.1", "t"), "role": fact(role, "t"), "rs_client": fact(False, "t")}
 
     def test_same_answer_as_the_deploy(self):
-        b, cfg = bgp_auto(), policy(dict(POLICY, session_class_asns={"6447": "collector", "24381": "ix-rs", "64515": "customer"}))
-        for asn in (64515, 205941, 6447, 24381, 64700):
+        b, cfg = bgp_auto(), policy(dict(POLICY, session_class_asns={"6447": "collector", "64499": "ix-rs", "64496": "customer"}))
+        for asn in (64496, 64497, 6447, 64499, 64501):
             for cls in (None, "customer", "transit"):
                 view = b._session_view({"remote_address": "192.0.2.1", "remote_as": {"asn": asn}, "custom_fields": {"session_class": cls}},
                                        cfg, [], {})
@@ -385,10 +463,11 @@ class Classification(unittest.TestCase):
 
     def test_reasons(self):
         cfg = policy(POLICY)
-        for s, nb, kind, why in ((self.s(17290), None, "ibgp", "both ends"), (self.s(40419, local=40419), None, "ibgp", "both ends"),
-                                 (self.s(64515), None, "transit", "transit_asns"), (self.s(24381), None, "route-server", "session_class_asns"),
-                                 (self.s(64700), "customer", "customer", "in NetBox"), (self.s(64700, "customer"), None, "transit", "role"),
-                                 (self.s(64700), None, "unknown", "ix-bilateral"), (self.s(None), None, "unknown", "not known")):
+        for s, nb, kind, why in ((self.s(64500), None, "ibgp", "both ends"), (self.s(64511, local=64511), None, "ibgp", "both ends"),
+                                 (self.s(64500, local=64511), None, "unknown", "our own AS"),
+                                 (self.s(64496), None, "transit", "transit_asns"), (self.s(64499), None, "route-server", "session_class_asns"),
+                                 (self.s(64501), "customer", "customer", "in NetBox"), (self.s(64501, "customer"), None, "transit", "role"),
+                                 (self.s(64501), None, "unknown", "ix-bilateral"), (self.s(None), None, "unknown", "not known")):
             c = classify(s, cfg, nb)
             self.assertEqual(c["kind"], kind)
             self.assertIn(why, c["reason"])
@@ -448,7 +527,7 @@ class CompareAndAdopt(unittest.TestCase):
         self.assertEqual([r["peer"] for r in c["inactive_in_netbox"]], ["203.0.113.201"])
         self.assertFalse(c["in_sync"])
         self.assertTrue(c["device_in_model"])
-        self.assertNotIn("fixture-vultr-pass", json.dumps(c), "NetBox's password stays out too")
+        self.assertNotIn("fixture-transit-pass", json.dumps(c), "NetBox's password stays out too")
 
     def test_unknown_is_not_a_difference(self):
         self.doc["sessions"] = [s for s in self.doc["sessions"] if val(s, "peer_address") == "169.254.169.254"]
@@ -480,7 +559,7 @@ class CompareAndAdopt(unittest.TestCase):
         self.assertEqual(self.apply(p), (1, 0, len(p["entries"]) - 1))
         peers = [w for w in self.nb.writes if w[1].startswith(adopt.PEERS)]
         self.assertEqual(len(peers), 1)
-        self.assertEqual((peers[0][0], peers[0][2]["name"], peers[0][2]["status"]), ("POST", "ixfabric_rs1", "active"))
+        self.assertEqual((peers[0][0], peers[0][2]["name"], peers[0][2]["status"]), ("POST", "ix_rs1", "active"))
         self.assertNotIn("password", peers[0][2])
         n = len(self.nb.writes)
         self.assertEqual(self.apply(p)[:2], (0, 1))
@@ -495,14 +574,14 @@ class CompareAndAdopt(unittest.TestCase):
 
     def test_stops_when_the_router_changed(self):
         p = self.plan("203.0.113.77", "169.254.169.254")
-        session(self.doc, "203.0.113.77")["peer_as"]["value"] = 64999
+        session(self.doc, "203.0.113.77")["peer_as"]["value"] = 64502
         with self.assertRaises(adopt.Stop):
             self.apply(p)
         self.assertEqual(self.nb.writes, [], "not even the entry that still fits")
 
     def test_stops_when_netbox_changed(self):
         p = self.plan("169.254.169.254")
-        next(x for x in self.raw["peers"] if x["name"] == "Vultr v4")["ttl"] = 9
+        next(x for x in self.raw["peers"] if x["name"] == "transit v4")["ttl"] = 9
         with self.assertRaises(adopt.Stop):
             self.apply(p)
         self.assertEqual(self.nb.writes, [])
@@ -523,12 +602,12 @@ class CompareAndAdopt(unittest.TestCase):
             self.apply(p)
 
     def test_missing_objects_stop_before_the_first_write(self):
-        p = self.plan("203.0.113.99", "169.254.169.254")      # AS64999 has no ASN object
-        with self.assertRaisesRegex(adopt.Stop, "AS64999 has no ASN object"):
+        p = self.plan("203.0.113.99", "169.254.169.254")      # AS64502 has no ASN object
+        with self.assertRaisesRegex(adopt.Stop, "AS64502 has no ASN object"):
             self.apply(p)
         self.assertEqual(self.nb.writes, [])
         self.apply(p, rir="arin")
-        self.assertIn(("POST", adopt.ASNS, {"asn": 64999, "rir": 1}), self.nb.writes)
+        self.assertIn(("POST", adopt.ASNS, {"asn": 64502, "rir": 1}), self.nb.writes)
         old = next(w for w in self.nb.writes if w[1] == adopt.PEERS)
         self.assertEqual((old[2]["status"], old[2]["enabled"]), ("offline", False), "a disabled session is adopted as offline")
         self.raw["routers"] = []
@@ -605,11 +684,11 @@ class Guard(unittest.TestCase):
         if manifest is not None:
             files["/m.json"] = manifest
         text = self.LIVE % "\n".join("%s BGP --- up 12:00:00.000 Established\n  BGP state: Established\n    Neighbor address: %s\n"
-                                     "    Neighbor AS: %s\n    Local AS: 17290\n" % r for r in rows)
+                                     "    Neighbor AS: %s\n    Local AS: 64500\n" % r for r in rows)
         h = fake_host(files, run={"birdc -r show protocols all": birdc or (0, text, "")})
         return guard(h, "/etc/bird/bird.conf", "/s/bird.conf", manifest_path="/m.json", running=running, accept=accept)
 
-    MINE = 'protocol bgp mine { local as 17290; neighbor 192.0.2.1 as 2; password "fixture-x"; ipv4 { import all; export none; }; }\n'
+    MINE = 'protocol bgp mine { local as 64500; neighbor 192.0.2.1 as 2; password "fixture-x"; ipv4 { import all; export none; }; }\n'
 
     def test_new_router(self):
         self.assertEqual(self.go(None, self.MINE, running=False), {"blocked": [], "warnings": [], "adopted": []})

@@ -6,3 +6,13 @@
 ﻿################################################################################
 __pycache__/
 *.pyc
+
+# Router discovery output describes the real network. This repository is public.
+router-report-*
+*.plan.json
+*.plan.json.old
+*.compare.json
+adopt.log
+discovery.pyz
+/recordings/
+netbox-export*.json

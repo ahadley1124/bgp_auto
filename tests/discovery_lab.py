@@ -3,7 +3,10 @@
 namespaces, each with real sessions over a plain link, a VLAN, GRE, IPv6, IPv6 link-local,
 multihop and loopbacks behind OSPF.
 
-  sudo tests/discovery_lab.py [bird2 bird3 frr] [--bird3 /path/to/bird] [--record DIR]
+  sudo tests/discovery_lab.py [bird2 bird3 frr pve] [--bird3 /path/to/bird] [--pve DIR] [--record DIR]
+
+pve is laid out like a Proxmox node: vmbr bridges, ifupdown2 and Proxmox's own FRR, all inside the
+Debian root at --pve (needs frr, python3 and iproute2 in it; use a throwaway one).
 
 Needs root and a kernel with GRE, 802.1Q, dummy and IPv6. On a machine without those, run it in
 User-Mode Linux with tests/discovery_lab_uml.py. Nothing in it can reach the outside.
@@ -30,8 +33,10 @@ from discovery import cli, runner  # noqa: E402
 from discovery.collect import collect  # noqa: E402
 
 FRR = "/usr/lib/frr"
-SECRETS = ["fixture-vultr-pass", "fixture-rs-pass", "fixture-ospf-pass", "fixture-old-pass", "fixture-vty-pass",
-           "fixture-const-pass"]
+SECRETS = ["fixture-transit-pass", "fixture-rs-pass", "fixture-ospf-pass", "fixture-old-pass", "fixture-vty-pass",
+           "fixture-const-pass", "fixture-hook-pass"]
+# Documentation AS numbers and addresses only: this repository is public.
+POLICY = {"own_asn": 64500, "transit_asns": [64496, 64497, 64498], "session_class_asns": {"64499": "ix-rs", "65540": "customer"}}
 RESULTS = []
 
 
@@ -59,7 +64,7 @@ def write(path, text, mode=0o640):
 # ---------------------------------------------------------------- network
 
 
-def network(r, p, b):
+def network(r, p, b, bridges=False):
     """r is the router, p holds its neighbors, b one more neighbor on the same IX LAN."""
     for n in (r, p, b):
         sh("ip netns add %s; ip -n %s link set lo up" % (n, n))
@@ -73,59 +78,66 @@ def network(r, p, b):
         sh("ip -n %s link set %s master ix up" % (p, port))
     sh("ip -n %s link set ix up; ip -n %s link add link ix name ix.100 type vlan id 100; ip -n %s link set ix.100 up; "
        "ip -n %s addr add 203.0.113.77/24 dev ix.100" % (b, b, b, b))
+    if bridges:         # the router's ports sit in Proxmox bridges, next to one guest's port
+        for port, br in (("wan", "vmbr0"), ("ix", "vmbr1")):
+            sh("ip -n {r} link add {br} type bridge; ip -n {r} link set {port} master {br}; ip -n {r} link set {port} up".format(
+                r=r, port=port, br=br))
+        sh("ip -n %s link add tap101i0 type dummy; ip -n %s link set tap101i0 master vmbr1" % (r, r))
     for n, me, you, ll in ((r, 2, 1, 1), (p, 1, 2, 2)):
         i = "ip -n %s " % n
+        wan, ix = ("vmbr0", "vmbr1") if bridges and n == r else ("wan", "ix")
         lo = 1 if n == r else 2
-        for c in ("link set wan address 02:00:00:00:00:%02x" % ll, "link set wan up", "link set ix up",
-                  "addr add 198.51.100.%d/30 dev wan" % me, "addr add 2001:db8:1::%d/64 dev wan nodad" % me,
-                  "link add link ix name ix.100 type vlan id 100", "link set ix.100 up",
+        for c in ("link set WAN address 02:00:00:00:00:%02x" % ll, "link set WAN up", "link set IX up",
+                  "addr add 198.51.100.%d/30 dev WAN" % me, "addr add 2001:db8:1::%d/64 dev WAN nodad" % me,
+                  "link add link IX name IX.100 type vlan id 100", "link set IX.100 up",
                   "link add gre-cust type gre local 198.51.100.%d remote 198.51.100.%d ttl 64 key 424242" % (me, you),
                   "link add gre-core type gre local 198.51.100.%d remote 198.51.100.%d ttl 64" % (me, you),
-                  "link set gre-cust up", "link set gre-core up",
+                  "link set gre-cust mtu 1472 up", "link set gre-core mtu 1476 up",
                   "addr add 10.255.9.%d/31 dev gre-cust" % (lo - 1), "addr add 10.255.2.%d/31 dev gre-core" % (lo - 1),
                   "link add dummy1 type dummy", "link set dummy1 up", "addr add 10.255.255.%d/32 dev dummy1" % lo,
                   "link add vx7 type vxlan id 7 local 198.51.100.%d remote 198.51.100.%d dstport 4789" % (me, you),
                   "link set vx7 up"):
-            sh(i + c)
-    sh("ip -n %s addr add 203.0.113.10/24 dev ix.100" % r)
+            sh(i + c.replace("WAN", wan).replace("IX", ix))
+    sh("ip -n %s addr add 203.0.113.10/24 dev %s.100" % (r, "vmbr1" if bridges else "ix"))
     sh("ip -n %s addr add 203.0.113.1/24 dev ix.100" % p)
     sh("ip -n %s addr add 169.254.169.254/32 dev lo" % p)
     sh("ip -n %s route add 169.254.169.254/32 via 198.51.100.1" % r)
 
 
+# retransmit 3: with FRR 10.6.1, hello and retransmit both at 5 seconds sometimes left MD5 OSPF stuck in ExStart.
 PEERS = """router id 10.255.255.2;
 protocol device {}
-protocol static { ipv4; route 45.1.0.0/20 blackhole; route 45.2.0.0/20 blackhole; }
-protocol static { ipv6; route 2a0a:100::/32 blackhole; }
+protocol static { ipv4; route 198.19.0.0/20 blackhole; route 198.19.16.0/20 blackhole; }
+protocol static { ipv6; route 2001:db8:100::/48 blackhole; }
 protocol ospf v2 core { ipv4 { import all; export none; };
-  area 0 { interface "gre-core" { type ptp; hello 5; dead 20; authentication cryptographic;
+  area 0 { interface "gre-core" { type ptp; hello 5; dead 20; retransmit 3; authentication cryptographic;
     password "fixture-ospf-pass" { id 1; algorithm keyed md5; }; }; interface "dummy1" { stub; }; }; }
 protocol kernel { ipv4 { export where source ~ [RTS_OSPF, RTS_OSPF_EXT1, RTS_OSPF_EXT2]; }; }
 protocol bfd { interface "*"; multihop {}; }
 template bgp T { hold time 30; connect retry time 3; error wait time 2, 4; graceful restart off; }
-protocol bgp vultr from T { local 169.254.169.254 as 64515; neighbor 198.51.100.2 as 17290; multihop 2;
-  password "fixture-vultr-pass"; ipv4 { import all; export where source = RTS_STATIC; }; }
-protocol bgp v6 from T { local 2001:db8:1::1 as 205941; neighbor 2001:db8:1::2 as 17290; ipv6 { import all; export all; }; }
-protocol bgp ll from T { local fe80::ff:fe00:2 as 34927; neighbor fe80::ff:fe00:1%wan as 17290; ipv6 { import all; export none; }; }
-protocol bgp rserver from T { local 203.0.113.1 as 24381; neighbor 203.0.113.10 as 17290; password "fixture-rs-pass";
+protocol bgp up from T { local 169.254.169.254 as 64496; neighbor 198.51.100.2 as 64500; multihop 2;
+  password "fixture-transit-pass"; ipv4 { import all; export where source = RTS_STATIC; }; }
+protocol bgp v6 from T { local 2001:db8:1::1 as 64497; neighbor 2001:db8:1::2 as 64500; ipv6 { import all; export all; }; }
+protocol bgp ll from T { local fe80::ff:fe00:2 as 64498; neighbor fe80::ff:fe00:1%wan as 64500; ipv6 { import all; export none; }; }
+protocol bgp rserver from T { local 203.0.113.1 as 64499; neighbor 203.0.113.10 as 64500; password "fixture-rs-pass";
   rs client; ipv4 { import all; export where source = RTS_STATIC; }; }
-protocol bgp cust from T { local 10.255.9.1 as 219040; neighbor 10.255.9.0 as 17290; ipv4 { import all; export none; }; }
-protocol bgp core1 from T { local 10.255.255.2 as 17290; neighbor 10.255.255.1 as 17290; bfd on; ipv4 { import all; export none; }; }
+protocol bgp cust from T { local 10.255.9.1 as 65540; neighbor 10.255.9.0 as 64500; ipv4 { import all; export none; }; }
+protocol bgp core1 from T { local 10.255.255.2 as 64500; neighbor 10.255.255.1 as 64500; bfd on; ipv4 { import all; export none; }; }
 """
 
 # The bilateral IX peer has a namespace of its own: BIRD applies one TCP MD5 key per neighbor
 # address to its shared listening socket, so it cannot share one with the route server.
 BILAT = """router id 10.255.255.3;
 protocol device {}
-protocol bgp bilat { local 203.0.113.77 as 64700; neighbor 203.0.113.10 as 17290; connect retry time 3;
+protocol bgp bilat { local 203.0.113.77 as 64501; neighbor 203.0.113.10 as 64500; connect retry time 3;
   error wait time 2, 4; ipv4 { import all; export none; }; }
 """
 
 BIRD_MAIN = """# typed by hand over several years
 router id 10.255.255.1;
 log syslog all;
-define OWN = 17290;
-define VULTR_AS = 64515;
+define OWN = 64500;
+define UP_AS = 64496;
 define RS_PASS = "fixture-const-pass-not-used";
 define RS_KEY = "fixture-rs-pass";
 /* old password "fixture-old-pass"; do not use */
@@ -162,29 +174,29 @@ filter from_rs { if net ~ [ 10.0.0.0/8+, 192.168.0.0/16{16,32} ] then reject; bg
     };
 }
 """,
-    "peers.d/10-transit.conf": """# Vultr. password is "fixture-old-pass" -- no, it changed
-protocol bgp vultr4 from upstream {
-    description "Vultr ORD v4";
-    neighbor 169.254.169.254 as VULTR_AS;
+    "peers.d/10-transit.conf": """# Transit. password is "fixture-old-pass" -- no, it changed
+protocol bgp transit4 from upstream {
+    description "Example transit v4";
+    neighbor 169.254.169.254 as UP_AS;
     multihop 2;
     source address 198.51.100.2;
-    password "fixture-vultr-pass";
+    password "fixture-transit-pass";
 }
-protocol bgp 'lsg-v6' { local 2001:db8:1::2 as OWN; neighbor 2001:db8:1::1 as (205940 + 1); connect retry time 3;
+protocol bgp 'transit-v6' { local 2001:db8:1::2 as OWN; neighbor 2001:db8:1::1 as (64496 + 1); connect retry time 3;
     ipv6 { import all; export none; next hop self; }; }
-protocol bgp servperso { local as OWN; neighbor fe80::ff:fe00:1%'wan' as 34927; connect retry time 3;
+protocol bgp transit_ll { local as OWN; neighbor fe80::ff:fe00:1%'wan' as 64498; connect retry time 3;
     ipv6 { import all; export none; }; }
 """.replace("fe00:1%'wan'", "fe00:2%'wan'"),
     "peers.d/20-ix.conf": """template bgp ixrs { local 203.0.113.10 as OWN; password RS_KEY; connect retry time 3; ipv4 { import filter from_rs; export filter to_upstream; }; }
-protocol bgp ixfabric_rs1 from ixrs { neighbor 203.0.113.1 as 24381; description "ixFabric RS1"; }
-protocol bgp { description "bilateral, no name given"; local as OWN; neighbor 203.0.113.77 as 64700; connect retry time 3;
+protocol bgp ix_rs1 from ixrs { neighbor 203.0.113.1 as 64499; description "Example IX RS1"; }
+protocol bgp { description "bilateral, no name given"; local as OWN; neighbor 203.0.113.77 as 64501; connect retry time 3;
     ipv4 { import where net.len <= 24; export none; receive limit 50 action disable; }; }
-protocol bgp old_peer { disabled; local as OWN; neighbor 203.0.113.99 as 64999; ipv4 { import none; export none; }; }
-protocol bgp ixdyn { local as OWN; neighbor range 203.0.113.128/25 as 64701; ipv4 { import none; export none; }; }
+protocol bgp old_peer { disabled; local as OWN; neighbor 203.0.113.99 as 64502; ipv4 { import none; export none; }; }
+protocol bgp ixdyn { local as OWN; neighbor range 203.0.113.128/25 as 64503; ipv4 { import none; export none; }; }
 """,
-    "peers.d/30-inside.conf": """protocol bgp breezenodes { local as OWN; neighbor 10.255.9.1 as 219040; connect retry time 3;
+    "peers.d/30-inside.conf": """protocol bgp customer1 { local as OWN; neighbor 10.255.9.1 as 65540; connect retry time 3;
     ipv4 { import all; export where source = RTS_STATIC; }; }
-protocol bgp nl1 { local 10.255.255.1 as OWN; neighbor 10.255.255.2 internal; bfd on; connect retry time 3; rr client;
+protocol bgp core2 { local 10.255.255.1 as OWN; neighbor 10.255.255.2 internal; bfd on; connect retry time 3; rr client;
     ipv4 { import all; export all; next hop self; }; }
 """,
 }
@@ -210,37 +222,37 @@ interface dummy1
  ip ospf area 0
  ip ospf passive
 exit
-router bgp 17290
+router bgp 64500
  bgp router-id 10.255.255.1
  neighbor UPSTREAM peer-group
- neighbor UPSTREAM password fixture-vultr-pass
+ neighbor UPSTREAM password fixture-transit-pass
  neighbor UPSTREAM ebgp-multihop 2
  neighbor UPSTREAM timers connect 3
- neighbor 169.254.169.254 remote-as 64515
+ neighbor 169.254.169.254 remote-as 64496
  neighbor 169.254.169.254 peer-group UPSTREAM
- neighbor 169.254.169.254 description Vultr ORD v4
+ neighbor 169.254.169.254 description Example transit v4
  neighbor 169.254.169.254 update-source 198.51.100.2
  neighbor IXRS peer-group
- neighbor IXRS remote-as 24381
+ neighbor IXRS remote-as 64499
  neighbor IXRS password fixture-rs-pass
  neighbor IXRS timers connect 3
  neighbor 203.0.113.1 peer-group IXRS
- neighbor 203.0.113.1 description ixFabric RS1
+ neighbor 203.0.113.1 description Example IX RS1
  neighbor IXDYN peer-group
- neighbor IXDYN remote-as 64701
- neighbor 203.0.113.77 remote-as 64700
+ neighbor IXDYN remote-as 64503
+ neighbor 203.0.113.77 remote-as 64501
  neighbor 203.0.113.77 timers connect 3
- neighbor 203.0.113.99 remote-as 64999
+ neighbor 203.0.113.99 remote-as 64502
  neighbor 203.0.113.99 shutdown
- neighbor 10.255.9.1 remote-as 219040
+ neighbor 10.255.9.1 remote-as 65540
  neighbor 10.255.9.1 timers connect 3
  neighbor 10.255.255.2 remote-as internal
  neighbor 10.255.255.2 update-source dummy1
  neighbor 10.255.255.2 bfd
  neighbor 10.255.255.2 timers connect 3
- neighbor 2001:db8:1::1 remote-as 205941
+ neighbor 2001:db8:1::1 remote-as 64497
  neighbor 2001:db8:1::1 timers connect 3
- neighbor fe80::ff:fe00:2 remote-as 34927
+ neighbor fe80::ff:fe00:2 remote-as 64498
  neighbor fe80::ff:fe00:2 interface wan
  neighbor fe80::ff:fe00:2 timers connect 3
  bgp listen range 203.0.113.128/25 peer-group IXDYN
@@ -279,15 +291,40 @@ exit
 """
 
 
+INTERFACES = """# hand-edited Proxmox network config
+auto lo
+iface lo inet loopback
+
+iface wan inet manual
+auto vmbr0
+iface vmbr0 inet static
+\taddress 198.51.100.2/30
+\tbridge-ports wan
+\tbridge-stp off
+\tpost-up ip route add 169.254.169.254/32 via 198.51.100.1
+\tpost-up /usr/local/bin/tunnel-up --key fixture-hook-pass
+source interfaces.d/*
+"""
+INTERFACES_D = """auto vmbr1.100
+iface vmbr1.100 inet static
+\taddress 203.0.113.10/24
+\tvlan-raw-device vmbr1
+"""
+
+
 class Router:
-    def __init__(self, kind, work, bird3):
+    def __init__(self, kind, work, bird3, pve=""):
         self.kind, self.ns, self.pns, self.bns = kind, "dl-" + kind, "dl-p-" + kind, "dl-b-" + kind
         self.dir = os.path.join(work, kind)
         self.bird = bird3 if kind == "bird3" else shutil.which("bird")
-        self.daemon = "frr" if kind == "frr" else "bird"
+        self.daemon = "frr" if kind in ("frr", "pve") else "bird"
+        # On the Proxmox lookalike everything on the router runs inside that root, and paths are as seen there.
+        self.root = pve if kind == "pve" else ""
+        self.chroot = "chroot %s " % pve if self.root else ""
+        self.python = "/usr/bin/python3" if self.root else sys.executable
 
     def start(self):
-        network(self.ns, self.pns, self.bns)
+        network(self.ns, self.pns, self.bns, bridges=bool(self.root))
         for ns, name, text in ((self.pns, "peers", PEERS), (self.bns, "bilat", BILAT)):
             base = self.dir + "/" + name
             write(base + ".conf", text)
@@ -300,21 +337,29 @@ class Router:
             sh("ip netns exec %s %s -c %s -s %s -P %s/bird.pid" % (self.ns, self.bird, self.conf, self.sock, self.dir))
             self.files = [self.conf] + [self.dir + "/etc/" + n for n in BIRD_FILES]
         else:
-            self.conf = "/etc/frr/%s/frr.conf" % self.ns
-            write(self.conf, FRR_CONF)
-            write("/etc/frr/%s/vtysh.conf" % self.ns, "service integrated-vtysh-config\n")
-            sh("mkdir -p /var/run/frr/%s; chown -R frr:frr /etc/frr/%s /var/run/frr/%s" % (self.ns, self.ns, self.ns))
-            for d in ("zebra", "staticd", "bfdd", "ospfd", "bgpd"):
-                sh("ip netns exec %s %s/%s -d -N %s -A 127.0.0.1" % (self.ns, FRR, d, self.ns))
-            print(sh("vtysh -N %s -b" % self.ns, ok=True).strip())
-            self.files = [self.conf]
+            root, ch = self.root, self.chroot
+            if root:
+                sh("mount --bind /proc %s/proc" % root, ok=True)
+                write(root + "/etc/network/interfaces", INTERFACES, 0o644)
+                write(root + "/etc/network/interfaces.d/ix", INTERFACES_D, 0o644)
+                os.makedirs(root + "/etc/pve/sdn", exist_ok=True)
+            self.conf = root + "/etc/frr/%s/frr.conf" % self.ns
+            write(self.conf, FRR_CONF.replace("interface wan", "interface vmbr0") if root else FRR_CONF)
+            write(root + "/etc/frr/%s/vtysh.conf" % self.ns, "service integrated-vtysh-config\n")
+            sh(ch + "sh -c 'mkdir -p /var/run/frr/%s; chown -R frr:frr /etc/frr/%s /var/run/frr'" % (self.ns, self.ns))
+            for d in ("mgmtd", "zebra", "staticd", "bfdd", "ospfd", "bgpd"):
+                if d != "mgmtd" or os.path.exists("%s%s/%s" % (root, FRR, d)):
+                    # FRR 10 keeps its output open after going to the background: a pipe would never end.
+                    sh("ip netns exec %s %s%s/%s -d -N %s -A 127.0.0.1 >%s/%s.out 2>&1" % (self.ns, ch, FRR, d, self.ns, self.dir, d))
+            print(sh(ch + "vtysh -N %s -b" % self.ns, ok=True).strip())
+            self.files = [self.conf] + ([root + "/etc/network/interfaces"] if root else [])
 
     def sessions_now(self):
         """{name: (state, since)} straight from the daemon, not through the code under test."""
         if self.daemon == "bird":
             out = sh("birdc -s %s show protocols" % self.sock)
             return {m[0]: (m[2], m[1]) for m in re.findall(r"^(\S+)\s+BGP\s+\S+\s+\S+\s+(\S+)\s+(\S+)", out, re.M)}
-        data = json.loads(sh("vtysh -N %s -c 'show bgp neighbors json'" % self.ns))
+        data = json.loads(sh(self.chroot + "vtysh -N %s -c 'show bgp neighbors json'" % self.ns))
         return {n: (p["bgpState"], p["connectionsEstablished"], p["connectionsDropped"])
                 for n, p in data.items() if isinstance(p, dict)}
 
@@ -328,32 +373,32 @@ class Router:
             with open(f, "rb") as h:
                 out[f] = (hashlib.sha256(h.read()).hexdigest(), st.st_mtime_ns, st.st_mode, st.st_uid)
         if self.daemon == "frr":
-            out["running"] = hashlib.sha256(sh("vtysh -N %s -c 'show running-config'" % self.ns).encode()).hexdigest()
+            out["running"] = hashlib.sha256(sh(self.chroot + "vtysh -N %s -c 'show running-config'" % self.ns).encode()).hexdigest()
         folder = os.path.dirname(self.conf)
         out["tree"] = sorted(os.path.join(d, x) for d, _, fs in os.walk(folder) for x in fs)
         return out
 
     def network_state(self):
         text = sh("ip -n %s -d link; ip -n %s addr; ip -n %s route; ip -n %s -6 route" % ((self.ns,) * 4))
-        return re.sub(r"(expires|valid_lft|preferred_lft) \S+", "", text)
+        return re.sub(r"(\w*_?timer|expires|valid_lft|preferred_lft) +\S+", "", text)   # bridges print running timers
 
 
 # What discovery must find. (state, kind, how it is carried, password set, other facts)
 EXPECT = {
-    "169.254.169.254": dict(peer_as=64515, state="established", kind="transit", carried=["a manual route", "via 198.51.100.1, interface wan"],
-                            auth=True, multihop=2, local="198.51.100.2", description="Vultr ORD v4"),
-    "2001:db8:1::1": dict(peer_as=205941, state="established", kind="transit", carried=["interface wan"], auth=False,
+    "169.254.169.254": dict(peer_as=64496, state="established", kind="transit", carried=["a manual route", "via 198.51.100.1, interface wan"],
+                            auth=True, multihop=2, local="198.51.100.2", description="Example transit v4"),
+    "2001:db8:1::1": dict(peer_as=64497, state="established", kind="transit", carried=["interface wan"], auth=False,
                           local="2001:db8:1::2"),
-    "fe80::ff:fe00:2": dict(peer_as=34927, state="established", kind="transit", carried=["interface wan"], auth=False),
-    "203.0.113.1": dict(peer_as=24381, state="established", kind="route-server", carried=["VLAN 100 on ix"], auth=True,
-                        local="203.0.113.10", description="ixFabric RS1"),
-    "203.0.113.77": dict(peer_as=64700, state="established", kind="unknown", carried=["VLAN 100 on ix"], auth=False),
-    "10.255.9.1": dict(peer_as=219040, state="established", kind="customer", auth=False,
+    "fe80::ff:fe00:2": dict(peer_as=64498, state="established", kind="transit", carried=["interface wan"], auth=False),
+    "203.0.113.1": dict(peer_as=64499, state="established", kind="route-server", carried=["VLAN 100 on ix"], auth=True,
+                        local="203.0.113.10", description="Example IX RS1"),
+    "203.0.113.77": dict(peer_as=64501, state="established", kind="unknown", carried=["VLAN 100 on ix"], auth=False),
+    "10.255.9.1": dict(peer_as=65540, state="established", kind="customer", auth=False,
                        carried=["GRE tunnel gre-cust (198.51.100.2 to 198.51.100.1) over interface wan"]),
-    "10.255.255.2": dict(peer_as=17290, state="established", kind="ibgp", auth=False, bfd=True, local="10.255.255.1",
+    "10.255.255.2": dict(peer_as=64500, state="established", kind="ibgp", auth=False, bfd=True, local="10.255.255.1",
                          carried=["loopback to loopback (10.255.255.1 on dummy1)", "learned by OSPF",
                                   "GRE tunnel gre-core", "over interface wan"]),
-    "203.0.113.99": dict(peer_as=64999, enabled=False, kind="unknown", carried=["VLAN 100 on ix"], auth=False),
+    "203.0.113.99": dict(peer_as=64502, enabled=False, kind="unknown", carried=["VLAN 100 on ix"], auth=False),
 }
 
 
@@ -412,15 +457,15 @@ def netbox_data(device):
 
     def peer(name, addr, source, remote, **k):
         peers.append(dict({"id": len(peers) + 1, "name": name, "scope": {"id": 1}, "peer": ip(addr),
-                           "source": ip(source) if source else None, "local_as": asn(17290), "remote_as": asn(remote),
+                           "source": ip(source) if source else None, "local_as": asn(64500), "remote_as": asn(remote),
                            "status": {"value": "active"}, "enabled": True, "ttl": None, "password": None, "bfd": None,
                            "custom_fields": {}}, **k))
-    peer("lsg v6", "2001:db8:1::1", "2001:db8:1::2", 205941)
-    peer("Vultr v4", "169.254.169.254", "198.51.100.2", 64515, ttl=5, password="fixture-vultr-pass")
-    peer("customer", "10.255.9.1", None, 219041)
-    peer("gone", "203.0.113.200", None, 64702)
-    peer("later", "203.0.113.201", None, 64703, status={"value": "planned"})
-    for n in (64700, 24381, 219040, 34927):
+    peer("transit v6", "2001:db8:1::1", "2001:db8:1::2", 64497)
+    peer("transit v4", "169.254.169.254", "198.51.100.2", 64496, ttl=5, password="fixture-transit-pass")
+    peer("customer", "10.255.9.1", None, 65541)
+    peer("gone", "203.0.113.200", None, 64504)
+    peer("later", "203.0.113.201", None, 64505, status={"value": "planned"})
+    for n in (64501, 64499, 65540, 64498):
         asn(n)
     dev = {"id": 1, "name": device, "role": {"slug": "transit-router"}, "site": {"slug": "lab"}, "status": {"value": "active"},
            "primary_ip4": {"address": "198.51.100.2/30"}, "custom_fields": {"loopback_ip": "10.255.255.1/32", "bgp_primary": True}}
@@ -463,27 +508,29 @@ def test_router(r, work, record):
     before, sums, net = r.sessions_now(), r.checksums(), r.network_state()
     out = {}
     pyz = os.path.join(work, "discovery.pyz")
-    p = subprocess.run(["ip", "netns", "exec", r.ns, sys.executable, pyz, "collect", "--same-netns", "--device", r.ns],
+    if r.root:
+        shutil.copy(pyz, r.root + "/run/discovery.pyz")
+        pyz = "/run/discovery.pyz"
+    p = subprocess.run(["ip", "netns", "exec", r.ns] + r.chroot.split() + [r.python, pyz, "collect", "--same-netns", "--device", r.ns],
                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
     out["collect"] = p.stdout + p.stderr
     check(p.returncode == 0, name + ": collect succeeds", p.stderr + p.stdout[:500])
     doc = json.loads(p.stdout)
     write(work + "/%s.json" % name, p.stdout)
     for _ in range(3):
-        sh("ip netns exec %s %s %s collect --same-netns" % (r.ns, sys.executable, pyz))
+        sh("ip netns exec %s %s%s %s collect --same-netns" % (r.ns, r.chroot, r.python, pyz))
     after = r.sessions_now()
     check(same(before, after), name + ": sessions untouched by four collections (state and since)", (before, after))
     check(sums == r.checksums(), name + ": config files, their times and the running config untouched")
     check(net == r.network_state(), name + ": interfaces, addresses and routes untouched")
 
     det = doc["detection"]
-    want = {"bird2": ("bird", 2), "bird3": ("bird", 3), "frr": ("frr", 8)}[name]
+    want = {"bird2": ("bird", 2), "bird3": ("bird", 3), "frr": ("frr", 8), "pve": ("frr", 10)}[name]
     check((det["daemon"], det["major"], det["routing_daemon_detected"]) == want + (want[0],),
           name + ": detected as %s %d (%s)" % (want + (det["version"],)), det)
     check(not doc["unparsed"], name + ": the whole config was understood", doc["unparsed"])
     from discovery.classify import classify, policy
-    cfg = policy(cli._policy(os.path.join(ROOT, "group_vars", "all.yml")) if yaml_ok() else {
-        "transit_asns": [64515, 205941, 34927], "session_class_asns": {"24381": "ix-rs", "219040": "customer"}})
+    cfg = policy(POLICY)
     for addr, w in EXPECT.items():
         s = facts(doc, addr)
         if not s:
@@ -495,6 +542,9 @@ def test_router(r, work, record):
                 got = classify(s, cfg)["kind"]
             elif k == "carried":
                 got = s["carried_by"].get("text", "")
+                if r.root:
+                    v = [x.replace("interface wan", "bridge vmbr0 (port wan)")
+                         .replace("VLAN 100 on ix", "VLAN 100 on bridge vmbr1 (port ix, 1 guest port) (vmbr1.100)") for x in v]
                 if not all(x in got for x in v):
                     bad.append("carried by %r" % s["carried_by"])
                 continue
@@ -507,10 +557,10 @@ def test_router(r, work, record):
             if got != v:
                 bad.append("%s: want %r got %r" % (k, v, s.get(k, got)))
         where = s["defined_in"].get("value")
-        if not where or where["file"] not in r.files:
+        if not where or r.root + where["file"] not in r.files:
             bad.append("defined_in %r" % s["defined_in"])
         else:
-            with open(where["file"]) as f:
+            with open(r.root + where["file"]) as f:
                 line = f.read().split("\n")[where["line"] - 1]
             if r.daemon == "frr" and "neighbor " + addr not in line or r.daemon == "bird" and "protocol bgp" not in line:
                 bad.append("wrong line: %s" % line)
@@ -520,7 +570,7 @@ def test_router(r, work, record):
           name + ": the listen range is reported, its peer address is unknown", s)
     tuns = {t["name"]: t for t in doc["tunnels"]}
     check(set(tuns) == {"gre-cust", "gre-core", "vx7"} and tuns["gre-cust"]["key_set"] and not tuns["gre-core"]["key_set"]
-          and tuns["vx7"]["vni"] == 7 and "wan" in tuns["gre-core"]["underlay"]["text"], name + ": tunnels", tuns)
+          and tuns["vx7"]["vni"] == 7 and ("vmbr0" if r.root else "wan") in tuns["gre-core"]["underlay"]["text"], name + ": tunnels", tuns)
     check([v["id"] for v in doc["vlans"]] == [100], name + ": VLAN", doc["vlans"])
     o = doc["ospf"]
     check(len(o) == 1 and o[0]["neighbors"] and o[0]["neighbors"][0]["state"] == "full"
@@ -529,11 +579,30 @@ def test_router(r, work, record):
     own = next((p for p in doc["originated"] if p["prefix"] == "192.0.2.0/24" and p["how"] != ("static" if r.daemon == "frr" else "")), {})
     to = (own.get("announced_to") or {}).get("value") or []
     peer_name = facts(doc, "169.254.169.254")["name"]
-    check(peer_name in to and facts(doc, "203.0.113.77")["name"] not in to, name + ": 192.0.2.0/24 is announced to Vultr, "
+    check(peer_name in to and facts(doc, "203.0.113.77")["name"] not in to, name + ": 192.0.2.0/24 is announced to the transit, "
           "not to the bilateral peer", own)
     pol = [p["name"] for p in doc["policies"] if p["used_by"]]
     check(("to_upstream" in pol and "from_rs" in pol) if r.daemon == "bird" else
           {"TO-UPSTREAM", "FROM-UPSTREAM", "NO-RFC1918"} <= set(pol), name + ": policies linked to sessions", doc["policies"])
+
+    if r.root:
+        i = {x["name"]: x for x in doc["interfaces"]}
+        check(doc["host"]["proxmox"] and not doc["host"]["sdn"]["writes_frr_conf"]
+              and i["vmbr0"]["configured_in"] == {"file": "/etc/network/interfaces", "line": 7}
+              and i["vmbr1.100"]["configured_in"] == {"file": "/etc/network/interfaces.d/ix", "line": 2}
+              and doc["host"]["configured_interfaces"]["vmbr0"]["not_shown"] == 2,
+              name + ": Proxmox node, bridges and VLAN found in the ifupdown2 files, hook commands only counted", doc["host"])
+        write(r.root + "/etc/pve/sdn/controllers.cfg", "evpn: core\n\tasn 65000\n\tpeers 10.0.0.1\n")
+    # ---- the one command for a person on the node: no Ansible, no NetBox
+    look = "ip netns exec %s %s%s %s look --same-netns --out /run/look.txt" % (r.ns, r.chroot, r.python, pyz)
+    screen = sh(look)
+    out["look"] = screen + open(r.root + "/run/look.txt").read()
+    check("8 BGP SESSIONS" in screen or "9 BGP SESSIONS" in screen, name + ": look writes a report", screen)
+    if r.root:
+        check("!! PROXMOX SDN WRITES frr.conf" in screen, name + ": look warns when Proxmox SDN writes frr.conf", screen)
+        os.remove(r.root + "/etc/pve/sdn/controllers.cfg")
+    code, text = run_cli("compare", "--router", r.root + "/run/look.txt", "--netbox-raw", nb_file(r, work), "--policy", work + "/policy.json")
+    check(code == 2 and "ONLY ON THE ROUTER" in text, name + ": the report can be compared with NetBox later", text)
 
     # ---- compare and adopt, against the mock NetBox
     out.update(adoption(r, doc, work))
@@ -545,10 +614,20 @@ def test_router(r, work, record):
     # Ask everything many times over: reading must not wear the daemon down.
     pids = sh("ip netns pids %s" % r.ns)
     for _ in range(25):
-        sh("ip netns exec %s %s %s collect --same-netns" % (r.ns, sys.executable, pyz))
+        sh("ip netns exec %s %s%s %s collect --same-netns" % (r.ns, r.chroot, r.python, pyz))
     check(alive(r) and pids == sh("ip netns pids %s" % r.ns) and same(before, r.sessions_now()),
           name + ": same processes and sessions after 25 more collections", sh("tail -5 %s/bird.log" % r.dir, ok=True))
-    if record:
+    if record and r.root:
+        # The chroot cannot see this file, so the recorder travels inside the package file's directory.
+        shutil.copytree(os.path.join(ROOT, "discovery"), r.root + "/run/src/discovery")
+        shutil.copy(os.path.join(HERE, "discovery_lab.py"), r.root + "/run/src")
+        sh("ip netns exec %s %s%s -c \"import sys, json; sys.path[:0] = ['/run/src']; import discovery_lab as l; "
+           "from discovery.collect import collect; h = l.Recorder(); collect(h, device='%s', same_netns=True); "
+           "json.dump(h.log, open('/run/rec.json', 'w'))\"" % (r.ns, r.chroot, r.python, r.ns))
+        os.makedirs(record, exist_ok=True)
+        shutil.copy(r.root + "/run/rec.json", record + "/pve.json")
+        trim(record + "/pve.json", r)
+    elif record:
         os.makedirs(record, exist_ok=True)
         code = ("import sys, json; sys.path[:0] = [%r, %r]; import discovery_lab as l; from discovery.collect import collect; "
                 "h = l.Recorder(); collect(h, device=%r, same_netns=True); json.dump(h.log, open(%r, 'w'))"
@@ -575,12 +654,10 @@ def trim(path, r):
         f.write("\n")
 
 
-def yaml_ok():
-    try:
-        import yaml  # noqa: F401
-        return True
-    except ImportError:
-        return False
+def nb_file(r, work):
+    path = os.path.join(work, r.kind, "nb.json")
+    write(path, json.dumps(netbox_data(r.ns)))
+    return path
 
 
 def run_cli(*args):
@@ -605,7 +682,7 @@ def adoption(r, doc, work):
         os.environ.update(NETBOX_URL="http://127.0.0.1:%s" % srv.stdout.readline().strip(), NETBOX_TOKEN="testtoken")
         router = work + "/%s.json" % name
         pol = d + "/policy.json"
-        write(pol, json.dumps({"transit_asns": [64515, 205941, 34927], "session_class_asns": {"24381": "ix-rs", "219040": "customer"}}))
+        write(pol, json.dumps(POLICY))
         plan, log = d + "/plan.json", d + "/adopt.log"
         base = ["--router", router, "--policy", pol, "--plan", plan]
         code, text = run_cli("compare", *base, "--json-out", d + "/compare.json", "--report", d + "/report.txt")
@@ -632,7 +709,7 @@ def adoption(r, doc, work):
         touched = [w for w in writes if w["path"].startswith("/api/plugins")]
         check(code == 0 and [w["method"] for w in touched] == ["POST", "PATCH"] or [w["method"] for w in touched] == ["PATCH", "POST"],
               name + ": only the two approved entries are written", (text4, writes))
-        check(not any("203.0.113.77" in json.dumps(w) or "219040" in json.dumps(w) for w in writes),
+        check(not any("203.0.113.77" in json.dumps(w) or "65540" in json.dumps(w) for w in writes),
               name + ": unapproved entries are not written", writes)
         n = len(writes)
         code, text5 = run_cli("apply", *base, "--log", log, "--write")
@@ -643,7 +720,7 @@ def adoption(r, doc, work):
             e["approved"] = e["set"].get("peer") == "203.0.113.77"
         write(plan, json.dumps(p))
         changed = json.loads(json.dumps(doc))
-        facts(changed, "203.0.113.77")["peer_as"]["value"] = 64799
+        facts(changed, "203.0.113.77")["peer_as"]["value"] = 64506
         write(d + "/changed.json", json.dumps(changed))
         code, text6 = run_cli("apply", "--router", d + "/changed.json", "--policy", pol, "--plan", plan, "--write")
         check(code == 1 and "nothing was written" in text6 and len(open(wlog).readlines()) == n,
@@ -661,14 +738,14 @@ def guard_live(r, work):
     """The hand-made router against a staged config that only knows the IPv6 session."""
     name, staged = r.kind, r.dir + "/staged/bird.conf"
     write(staged, "router id 10.255.255.1;\nprotocol device {}\ninclude \"generated/70-ebgp.conf\";\n")
-    write(r.dir + "/staged/generated/70-ebgp.conf", "# Ansible managed\nprotocol bgp tr_lsg { local 2001:db8:1::2 as 17290; "
-          "neighbor 2001:db8:1::1 as 205941; ipv6 { import all; export none; }; }\n"
-          "protocol bgp rserver { local 203.0.113.10 as 17290; neighbor 203.0.113.1 as 24381; ipv4 { import all; export none; }; }\n")
+    write(r.dir + "/staged/generated/70-ebgp.conf", "# Ansible managed\nprotocol bgp tr_transit { local 2001:db8:1::2 as 64500; "
+          "neighbor 2001:db8:1::1 as 64497; ipv6 { import all; export none; }; }\n"
+          "protocol bgp rserver { local 203.0.113.10 as 64500; neighbor 203.0.113.1 as 64499; ipv4 { import all; export none; }; }\n")
     before = r.sessions_now()
     code, text = run_cli("guard", "--config", r.conf, "--staged", staged, "--socket", r.sock)
     res = json.loads(text)
     blocked = {b["session"] for b in res["blocked"]}
-    check(code == 2 and {"vultr4", "servperso", "breezenodes", "nl1", "ixfabric_rs1"} <= blocked and "lsg-v6" not in blocked
+    check(code == 2 and {"transit4", "transit_ll", "customer1", "core2", "ix_rs1"} <= blocked and "transit-v6" not in blocked
           and "old_peer" not in blocked, name + ": guard blocks a deploy that would drop hand-made sessions", text)
     check("uses a password and NetBox has none" in text, name + ": guard blocks losing a password", text)
     check(any("restart" in w for w in res["warnings"]), name + ": guard warns that a renamed session restarts", text)
@@ -682,6 +759,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("kinds", nargs="*")
     ap.add_argument("--bird3", help="a BIRD 3 binary; without it bird3 is skipped")
+    ap.add_argument("--pve", default="", help="a Debian root with Proxmox's FRR; without it pve is skipped")
     ap.add_argument("--record", help="directory for recordings")
     ap.add_argument("--keep", help="copy the collected JSON and reports here")
     a = ap.parse_args()
@@ -695,13 +773,14 @@ def main():
         raise SystemExit("this kernel lacks GRE or dummy interfaces: use tests/discovery_lab_uml.py")
     finally:
         sh("ip netns del dl-probe")
-    kinds = a.kinds or [k for k in ("bird2", "bird3", "frr")
-                        if k != "bird3" or a.bird3 and (k != "frr" or os.path.exists(FRR))]
+    have = {"bird2": True, "bird3": a.bird3, "frr": os.path.exists(FRR), "pve": a.pve}
+    kinds = a.kinds or [k for k in have if have[k]]
     work = tempfile.mkdtemp(prefix="discovery-lab-")
     os.chmod(work, 0o755)
-    routers = [Router(k, work, a.bird3) for k in kinds]
+    routers = [Router(k, work, a.bird3, a.pve) for k in kinds]
     try:
         run_cli("build", work + "/discovery.pyz")
+        write(work + "/policy.json", json.dumps(POLICY))
         for r in routers:
             r.start()
         for r in routers:

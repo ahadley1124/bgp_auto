@@ -1,6 +1,7 @@
 ---
 # Find out what is already on each router and how it differs from NetBox. Changes nothing, on the
-# router or in NetBox. Results go to .cache/discovery (see docs/DISCOVERY.md).
+# router or in NetBox. Results go to ~/.local/state/bgp-auto/discovery,
+# outside this public repository; do not commit them (see docs/DISCOVERY.md).
 #
 #   ansible-playbook -i inventory/netbox.yml playbooks/discover.yml --become
 #   ansible-playbook -i inventory/netbox.yml playbooks/discover.yml --become -e device_name=vultr-1

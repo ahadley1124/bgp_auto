@@ -1,4 +1,6 @@
 """The readable report."""
+from discovery.compare import label
+from discovery.facts import val
 
 
 def _show(v):
@@ -23,10 +25,34 @@ def _row(r):
     return out
 
 
-def report(router, cmp_=None, plan=None):
+def _details(s):
+    """One line: families with counts, password, multihop, BFD."""
+    parts = []
+    for fam, c in s["channels"].items():
+        n = val(c, "routes")
+        parts.append(fam + (" in %s out %s" % (n.get("imported", "?"), n.get("exported", "?")) if n else ""))
+    auth = val(s, "auth")
+    parts.append("password " + ("unknown" if auth is None else "set" if auth["configured"] else "not set"))
+    if val(s, "multihop"):
+        parts.append("multihop %s" % val(s, "multihop"))
+    if val(s, "bfd"):
+        parts.append("BFD on")
+    return "; ".join(parts)
+
+
+def report(router, cmp_=None, plan=None, classes=None):
+    """classes: {(instance, name): class} for a report without NetBox."""
     det = router["detection"]
     out = ["Router %s, looked at %s" % (router["device"], router["collected_at"]), det["message"]]
     out += ["Note: " + n for n in det.get("notes", [])]
+    info = router.get("host") or {}
+    if info.get("proxmox"):
+        out.append("This is a Proxmox VE node%s." % (" (%s)" % info["proxmox_version"] if info["proxmox_version"] else ""))
+        if info["sdn"]["writes_frr_conf"]:
+            out += ["", "!! PROXMOX SDN WRITES frr.conf ON THIS NODE (%s)" % "; ".join(info["sdn"]["because"]),
+                    "!! Anything deployed to frr.conf is overwritten the next time SDN is applied.", ""]
+        else:
+            out.append("Proxmox SDN does not manage FRR here.")
     if det["status"] != "ok":
         return "\n".join(out) + "\n"
     if cmp_:
@@ -51,6 +77,25 @@ def report(router, cmp_=None, plan=None):
         if cmp_["inactive_in_netbox"]:
             out += ["", "Not active in NetBox and not on the router: "
                     + ", ".join("%s (%s)" % (n["peer"], n["status"]) for n in cmp_["inactive_in_netbox"])]
+    if not cmp_:
+        out += ["", "%d BGP SESSIONS (not compared with NetBox)" % len(router["sessions"])]
+        for s in router["sessions"]:
+            cls = (classes or {}).get((s["instance"], s["name"])) or {"kind": "unknown", "reason": "not classified"}
+            out += _row({"peer": label(s), "peer_as": val(s, "peer_as"), "router": s["name"], "description": val(s, "description"),
+                         "state": val(s, "state"), "class": cls,
+                         "carried_by": s["carried_by"].get("text") or "unknown: " + str(s["carried_by"].get("reason")),
+                         "defined_in": s["defined_in"].get("value"), "defined_unknown": s["defined_in"].get("unknown")})
+            out.append("      " + _details(s))
+            if len(router["instances"]) > 1:
+                out.append("      on %s" % s["instance"])
+    if router["interfaces"]:
+        out += ["", "INTERFACES"]
+        for i in router["interfaces"]:
+            where = i.get("configured_in")
+            out.append("  %s  %s%s  %s%s%s" % (
+                i["name"], i["kind"], " %s on %s" % (i["vlan"]["id"], i["vlan"]["parent"]) if i.get("vlan") else "",
+                "up" if i["up"] else "down", "  " + " ".join(i["addresses"]) if i["addresses"] else "",
+                "  (%s:%s)" % (where["file"], where["line"]) if where else ""))
     if router["tunnels"]:
         out += ["", "TUNNELS"]
         for t in router["tunnels"]:

@@ -112,10 +112,10 @@ class Playbooks(unittest.TestCase):
     def test_discover_then_adopt(self):
         self.output = ""
         me = ('protocol device {}\nprotocol bgp %s { strict bind; local 192.0.2.%d as %d; neighbor 192.0.2.%d as %d; multihop 2; '
-              'connect retry time 1; password "fixture-vultr-pass"; ipv4 { import all; export none; }; }\n')
-        self.bird("peer", "router id 192.0.2.2;\n" + me % ("edge", 2, 64515, 1, 17290))
-        self.bird("edge", "router id 192.0.2.1;\n" + me % ("vultr", 1, 17290, 2, 64515)
-                  + "protocol bgp spare { strict bind; local 192.0.2.1 as 17290; neighbor 192.0.2.3 as 64700; multihop 2; ipv4 { import none; export none; }; }\n")
+              'connect retry time 1; password "fixture-transit-pass"; ipv4 { import all; export none; }; }\n')
+        self.bird("peer", "router id 192.0.2.2;\n" + me % ("edge", 2, 64496, 1, 64500))
+        self.bird("edge", "router id 192.0.2.1;\n" + me % ("transit", 1, 64500, 2, 64496)
+                  + "protocol bgp spare { strict bind; local 192.0.2.1 as 64500; neighbor 192.0.2.3 as 64501; multihop 2; ipv4 { import none; export none; }; }\n")
         data = lab.netbox_data("edge")
         data["peers"] = []
         with open(self.tmp + "/netbox.json", "w") as f:
@@ -134,11 +134,11 @@ class Playbooks(unittest.TestCase):
         with open(self.tmp + "/out/edge.json") as f:
             both = json.load(f)
         self.assertEqual(len(both["instances"]), 2)
-        self.assertEqual({s["name"] for s in both["sessions"]}, {"edge", "vultr", "spare"})
+        self.assertEqual({s["name"] for s in both["sessions"]}, {"edge", "transit", "spare"})
 
         # The neighbor's side of the session has the router's own address as peer; adopt only what is ours.
         def established():
-            return "Established" in lab.sh("birdc -s %s/edge.ctl show protocols vultr" % self.tmp)
+            return "Established" in lab.sh("birdc -s %s/edge.ctl show protocols transit" % self.tmp)
         end = time.time() + 40
         while not established() and time.time() < end:
             time.sleep(1)
@@ -157,7 +157,7 @@ class Playbooks(unittest.TestCase):
         self.assertEqual(os.path.getsize(self.tmp + "/writes"), 0, "nothing approved, nothing written")
 
         for e in plan["entries"]:
-            e["approved"] = e["session"] == "vultr"
+            e["approved"] = e["session"] == "transit"
         self.assertEqual(sum(e["approved"] for e in plan["entries"]), 1)
         with open(path, "w") as f:
             json.dump(plan, f)
@@ -169,7 +169,7 @@ class Playbooks(unittest.TestCase):
         with open(self.tmp + "/writes") as f:
             writes = [json.loads(l) for l in f]
         peers = [w for w in writes if "/bgp/peer/" in w["path"]]
-        self.assertEqual([(w["method"], w["body"]["name"]) for w in peers], [("POST", "vultr")])
+        self.assertEqual([(w["method"], w["body"]["name"]) for w in peers], [("POST", "transit")])
         self.assertNotIn("192.0.2.3", json.dumps(writes))
         self.assertIn("1 already done", self.play("adopt.yml", adopt_write=True).stdout)
         with open(self.tmp + "/writes") as f:

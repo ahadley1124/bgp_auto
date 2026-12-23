@@ -7,6 +7,7 @@ from discovery.bird import BirdCollector
 from discovery.detect import detect
 from discovery.facts import unknown, val
 from discovery.frr import FrrCollector
+from discovery.hostinfo import host_info
 from discovery.linux import Net
 from discovery.redact import Secrets
 
@@ -41,10 +42,19 @@ def collect(host, device=None, same_netns=False, birdc_socket=None, now=None):
            "instances": [], "sessions": [], "interfaces": [], "vlans": [], "tunnels": [], "routes": [],
            "ospf": [], "bfd": [], "policies": [], "originated": [], "protocols": [],
            "unparsed": [], "warnings": []}
+    doc["host"], unparsed = host_info(host)
     if found["status"] == "ok":
         nets = {}
         for inst in found["instances"]:
             _instance(host, inst, doc, nets, secrets)
+        doc["unparsed"] += unparsed
+        for i in doc["interfaces"]:
+            conf = doc["host"]["configured_interfaces"].get(i["name"]) if i["netns"] == "this" else None
+            i["configured_in"] = {"file": conf["file"], "line": conf["line"]} if conf else None
+        if (doc["host"]["sdn"] or {}).get("writes_frr_conf") and found["daemon"] == "frr":
+            doc["warnings"].insert(0, "Proxmox SDN writes /etc/frr/frr.conf on this node (%s). Whatever is deployed there "
+                                      "by hand or by Ansible is overwritten the next time SDN is applied."
+                                   % "; ".join(doc["host"]["sdn"]["because"]))
         doc["complete"] = not doc["unparsed"]
     for inst in found["instances"]:
         inst.pop("netns_pid", None)

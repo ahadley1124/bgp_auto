@@ -16,6 +16,10 @@ import tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 WANTED = ["ipv6", "veth", "dummy", "8021q", "ip_gre", "vxlan", "bridge"]
 
+# The Debian root is read-only in the guest: give it a copy of /etc and empty run and tmp in memory.
+PVE = """mkdir /run/pve-etc; cp -a {r}/etc/. /run/pve-etc; mount --bind /run/pve-etc {r}/etc
+mount -t tmpfs t {r}/run; mount -t tmpfs t {r}/tmp; mkdir -p {r}/run/frr"""
+
 
 def load_modules(base):
     """modprobe without kmod: insert the wanted modules and what they need. Runs in the guest."""
@@ -58,13 +62,14 @@ mkdir -p /run; mount -t tmpfs t /run; mkdir -p /run/out /run/frr; mount -t hostf
 mount -t tmpfs t /etc/frr; mount -t tmpfs t /var/tmp
 echo 'service integrated-vtysh-config' > /etc/frr/vtysh.conf
 ip link set lo up; cd /
+{pve}
 : > /run/out/lab.log
 mount -t tmpfs t {tmp_cover}
 python3 {lab} {args} > /run/out/lab.log 2>&1
 echo "exit $?" >> /run/out/lab.log
 sync; echo o > /proc/sysrq-trigger; sleep 10
 """.format(me=shlex.quote(os.path.abspath(__file__)), modules=shlex.quote(os.path.abspath(a.modules)), out=shlex.quote(out),
-           tmp_cover="/mnt", lab=shlex.quote(os.path.join(HERE, "discovery_lab.py")), args=" ".join(map(shlex.quote, a.lab)))
+           tmp_cover="/mnt", lab=shlex.quote(os.path.join(HERE, "discovery_lab.py")), args=" ".join(map(shlex.quote, a.lab)), pve=PVE.format(r=shlex.quote(a.lab[a.lab.index("--pve") + 1])) if "--pve" in a.lab else "")
                 .replace("TMPDIR=/tmp", "TMPDIR=/mnt"))
     os.chmod(init, 0o755)
     subprocess.run([os.path.abspath(a.kernel), "mem=" + a.mem, "root=/dev/root", "rootfstype=hostfs", "rootflags=/", "ro",

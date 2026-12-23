@@ -1,6 +1,7 @@
 """Command line. Run with `python3 -m discovery COMMAND` from the repository root.
 
 On the router (read-only):
+  look                   everything, as one report file to read or send (no NetBox, no Ansible)
   detect                 which daemon runs here
   collect                everything, as JSON
   guard                  used by the BIRD deploy
@@ -16,10 +17,12 @@ Exit codes: 0 fine / everything matches, 1 error, 2 differences found (guard: de
 import argparse
 import json
 import os
+import re
 import sys
 
 from discovery import SCHEMA, SCHEMA_VERSION
 
+MARKER = "===== THE SAME DATA FOR PROGRAMS (JSON) =====\n"
 OK, ERROR, DIFFERENT, NO_DAEMON, INCOMPLETE, USAGE = 0, 1, 2, 3, 4, 64
 
 
@@ -37,7 +40,20 @@ def _load(path, what):
         raise SystemExit("%s %s: %s" % (what, path, e))
 
 
+def in_git(path):
+    """A warning when a file with router data would land inside a git repository."""
+    d = os.path.dirname(os.path.abspath(path))
+    while True:
+        if os.path.exists(os.path.join(d, ".git")):
+            return "WARNING: %s is inside the git repository %s. It describes your network: do not commit it." % (path, d)
+        if d == os.path.dirname(d):
+            return None
+        d = os.path.dirname(d)
+
+
 def _save(path, data, mode=0o600):
+    if in_git(path):
+        sys.stderr.write(in_git(path) + "\n")
     text = data if isinstance(data, str) else json.dumps(data, indent=2, sort_keys=False) + "\n"
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -45,20 +61,57 @@ def _save(path, data, mode=0o600):
 
 
 def _policy(path):
-    """bgp_policy from a JSON file, or from group_vars YAML when PyYAML (part of Ansible) is there."""
+    """bgp_policy from a JSON file or from group_vars YAML."""
     if not path:
         return {}
     if path.endswith((".yml", ".yaml")):
-        import yaml
         with open(path, encoding="utf-8") as f:
-            data = yaml.safe_load(f) or {}
-    else:
-        data = _load(path, "policy")
+            return _yaml_policy(f.read())
+    data = _load(path, "policy")
     return data.get("bgp_policy", data) or {}
 
 
+def _yaml_policy(text):
+    try:
+        import yaml
+    except ImportError:            # a router without Ansible
+        return _policy_without_yaml(text)
+    data = yaml.safe_load(text) or {}
+    return data.get("bgp_policy", data) or {}
+
+
+def _own_rules():
+    """group_vars/all.yml of this repository, or the copy packed into discovery.pyz."""
+    path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "group_vars", "all.yml")
+    if os.path.exists(path):
+        return _policy(path)
+    import pkgutil
+    try:
+        return _yaml_policy(pkgutil.get_data("discovery", "rules.yml").decode("utf-8"))
+    except (OSError, AttributeError):
+        return {}
+
+
+def _policy_without_yaml(text):
+    """Only the two settings that decide session classes, in the form group_vars/all.yml uses."""
+    out = {}
+    m = re.search(r"^  transit_asns:\s*\[([\d,\s]*)\]", text, re.M)
+    if m:
+        out["transit_asns"] = [int(x) for x in re.findall(r"\d+", m.group(1))]
+    m = re.search(r"^  session_class_asns:[^\n]*\n((?:    [^\n]*\n|\s*#[^\n]*\n)*)", text + "\n", re.M)
+    if m:
+        out["session_class_asns"] = {int(a): c for a, c in re.findall(r"^    (\d+):\s*([a-z-]+)", m.group(1), re.M)}
+    return out
+
+
 def _router(path):
-    r = _load(path, "router data")
+    """`collect` output, or a report written by `look`, which has the same data at its end."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+        r = json.loads(text.split(MARKER, 1)[1] if MARKER in text else text)
+    except (OSError, ValueError) as e:
+        raise SystemExit("router data %s: %s" % (path, e))
     if r.get("schema") != SCHEMA or r.get("schema_version") != SCHEMA_VERSION:
         raise SystemExit("%s: not version %d output of `discovery collect`" % (path, SCHEMA_VERSION))
     return r
@@ -93,6 +146,21 @@ def cmd_collect(a):
     from discovery.collect import collect
     doc = collect(_host(a), device=a.device, same_netns=a.same_netns, birdc_socket=a.socket)
     print(json.dumps(doc, indent=None if a.compact else 2))
+    return OK if doc["detection"]["status"] == "ok" else NO_DAEMON
+
+
+def cmd_look(a):
+    """For a person on the router: one command, one file."""
+    from discovery.classify import classify, policy
+    from discovery.collect import collect
+    from discovery.report import report
+    doc = collect(_host(a), device=a.device, same_netns=a.same_netns, birdc_socket=a.socket)
+    cfg = policy(_policy(a.policy) if a.policy else _own_rules())
+    text = report(doc, classes={(s["instance"], s["name"]): classify(s, cfg) for s in doc["sessions"]})
+    out = a.out or os.path.join(os.path.expanduser("~"), "router-report-%s.txt" % re.sub(r"[^A-Za-z0-9._-]", "_", doc["device"]))
+    _save(out, text + "\n" + MARKER + json.dumps(doc, indent=1) + "\n")
+    sys.stdout.write(text + "\nWritten to %s. It holds addresses, AS numbers, descriptions and config text, but no "
+                            "passwords or keys. Send it privately and do not commit it. Nothing on this machine was changed.\n" % os.path.abspath(out))
     return OK if doc["detection"]["status"] == "ok" else NO_DAEMON
 
 
@@ -173,6 +241,9 @@ def cmd_build(a):
         with zipfile.ZipFile(f, "w", zipfile.ZIP_DEFLATED) as z:
             for name in sorted(n for n in os.listdir(here) if n.endswith(".py")):
                 z.write(os.path.join(here, name), "discovery/" + name)
+            root = os.path.dirname(here)       # what `look` needs to classify sessions
+            z.write(os.path.join(root, "filter_plugins", "bgp_auto.py"), "bgp_auto.py")
+            z.write(os.path.join(root, "group_vars", "all.yml"), "discovery/rules.yml")
             z.writestr("__main__.py", "from discovery.cli import run\nrun()\n")
     os.replace(tmp, a.out)
     return OK
@@ -190,7 +261,7 @@ def parser():
             s.add_argument("--socket", help="BIRD control socket, when there is one BIRD and it is not in the usual place")
             s.add_argument("--tool", action="append", metavar="NAME=PATH", help="use this program for birdc, bird, vtysh, ip or wg")
         return s
-    for name, fn in (("detect", cmd_detect), ("collect", cmd_collect)):
+    for name, fn in (("look", cmd_look), ("detect", cmd_detect), ("collect", cmd_collect)):
         s = add(name, fn)
         s.add_argument("--same-netns", action="store_true", help="only daemons in this network namespace")
         if name == "detect":
@@ -198,6 +269,9 @@ def parser():
         else:
             s.add_argument("--device", help="NetBox device name (default: hostname)")
             s.add_argument("--compact", action="store_true")
+        if name == "look":
+            s.add_argument("--out", help="report file (default: router-report-<device>.txt in the home directory)")
+            s.add_argument("--policy", help="session class rules (default: group_vars/all.yml of this repository)")
     s = add("guard", cmd_guard)
     s.add_argument("--config", default="/etc/bird/bird.conf")
     s.add_argument("--staged", required=True)
@@ -218,7 +292,7 @@ def parser():
             s.add_argument("--log", help="append what was done here, one JSON object per line")
             s.add_argument("--write", action="store_true", help="really write to NetBox (default: dry run)")
             s.add_argument("--asn-rir", help="slug of the RIR for ASN objects that have to be created")
-            s.add_argument("--max-age", type=int, default=15, help="refuse router data older than this many minutes")
+            s.add_argument("--max-age", type=int, default=15, help="refuse router data older than this many minutes (0: any age)")
     s = add("build", cmd_build, False)
     s.add_argument("out")
     return p

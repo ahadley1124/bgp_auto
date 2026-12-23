@@ -346,7 +346,7 @@ class FrrCollector:
             for name, i in ((ifs or {}).get(o["vrf"], {}).get("interfaces") or {}).items():
                 opts = (self.conf.interfaces.get(name) or {"options": []})["options"]
                 rec["interfaces"].append({
-                    "interface": name, "network": "%s/%s" % (i.get("ipAddress"), i.get("ipAddressPrefixlen")),
+                    "interface": name, "network": "%s/%s" % (i["ipAddress"], i.get("ipAddressPrefixlen")) if i.get("ipAddress") else None,
                     "area": i.get("area"), "cost": i.get("cost"), "state": str(i.get("state", "")).lower(),
                     "type": str(i.get("networkType", "")).lower(), "hello": (i.get("timerMsecs") or 0) // 1000,
                     "dead": i.get("timerDeadSecs"),

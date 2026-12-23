@@ -1,6 +1,7 @@
 ---
 # Results on the controller: <host>.json, <host>.txt, <host>.compare.json, <host>.plan.json
-discovery_out_dir: "{{ playbook_dir }}/../.cache/discovery"
+# Outside the repository on purpose: these files describe the network, and the repository is public.
+discovery_out_dir: "{{ (lookup('ansible.builtin.env', 'XDG_STATE_HOME') or (lookup('ansible.builtin.env', 'HOME') ~ '/.local/state')) ~ '/bgp-auto/discovery' }}"
 
 # Where the session classes come from (transit_asns, session_class_asns).
 discovery_policy_file: "{{ playbook_dir }}/../group_vars/all.yml"

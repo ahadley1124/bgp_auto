@@ -69,7 +69,7 @@ _VTYSH_SHOW = (
 )
 
 ALLOWED = (
-    [["bird", "--version"], ["bird", "--help"]]
+    [["bird", "--version"], ["bird", "--help"], ["pveversion"]]
     + [["birdc", "-r"] + sock + cmd.split() for sock in ([], ["-s", "{path}"]) for cmd in _BIRD_SHOW]
     + [["vtysh"] + where + ["-c", cmd]
        for where in ([], ["--vty_socket", "{path}"], ["-N", "{word}"]) for cmd in _VTYSH_SHOW]

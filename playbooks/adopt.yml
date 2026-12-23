@@ -2,7 +2,7 @@
 # Write the approved entries of a router's plan to NetBox. The router is read again first; if it or
 # NetBox changed since the plan was made, nothing is written. The router itself is never changed.
 #
-#   1. playbooks/discover.yml writes .cache/discovery/<host>.plan.json
+#   1. playbooks/discover.yml writes ~/.local/state/bgp-auto/discovery/<host>.plan.json
 #   2. set "approved": true on the entries you want
 #   3. ansible-playbook -i inventory/netbox.yml playbooks/adopt.yml --become -e device_name=vultr-1
 #      shows what would be written; add -e adopt_write=true to write it
@@ -35,7 +35,7 @@
           {{ [ansible_playbook_python, '-m', 'discovery', 'apply',
               '--router', (adopt_dir | realpath) ~ '/' ~ inventory_hostname ~ '.json',
               '--plan', adopt_plan | realpath,
-              '--policy', (playbook_dir ~ '/../group_vars/all.yml') | realpath,
+              '--policy', discovery_policy_file | default(playbook_dir ~ '/../group_vars/all.yml') | realpath,
               '--log', (adopt_dir | realpath) ~ '/adopt.log']
              + (['--asn-rir', adopt_asn_rir] if adopt_asn_rir | default('') else [])
              + (['--write'] if adopt_write | default(false) | bool and not ansible_check_mode else []) }}
@@ -53,5 +53,7 @@
       ansible.builtin.debug:
         msg: "{{ adopt_run.stdout_lines if adopt_plan_file.stat.exists else 'no plan for this router, run playbooks/discover.yml first' }}"
   vars:
-    adopt_dir: "{{ discovery_out_dir | default(playbook_dir ~ '/../.cache/discovery') }}"
+    adopt_dir: >-
+      {{ discovery_out_dir | default((lookup('ansible.builtin.env', 'XDG_STATE_HOME')
+         or (lookup('ansible.builtin.env', 'HOME') ~ '/.local/state')) ~ '/bgp-auto/discovery') }}
     adopt_plan: "{{ adopt_dir }}/{{ inventory_hostname }}.plan.json"

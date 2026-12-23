@@ -192,6 +192,8 @@ def make_plan(router, cmp_, raw, cfg_over=None, now=None):
         addr = val(s, "peer_address")
         if row["class"]["kind"] == "ibgp":
             skip(row, "iBGP is built from the device list in NetBox (roles, hub, loopbacks), not from sessions.")
+        elif val(s, "peer_as") == cfg["own_asn"]:
+            skip(row, row["class"]["reason"])
         elif addr is None:
             skip(row, s["peer_address"].get("unknown") or "no peer address")
         elif ipaddress.ip_address(addr).is_link_local and ":" in addr:

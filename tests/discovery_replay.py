@@ -8,8 +8,8 @@ for _p in (ROOT, os.path.join(ROOT, "filter_plugins"), HERE):
         sys.path.insert(0, _p)
 from discovery import runner  # noqa: E402
 
-POLICY = {"transit_asns": [64515, 205941, 34927], "session_class_asns": {"24381": "ix-rs", "219040": "customer"}}
-SECRETS = ("fixture-vultr-pass", "fixture-rs-pass", "fixture-ospf-pass", "fixture-old-pass", "fixture-vty-pass",
+from discovery_lab import POLICY  # noqa: E402
+SECRETS = ("fixture-transit-pass", "fixture-rs-pass", "fixture-ospf-pass", "fixture-old-pass", "fixture-vty-pass",
            "fixture-const-pass")
 
 

@@ -13,6 +13,9 @@ IGP = ("ospf", "isis", "ospf6", "rip", "babel", "eigrp")
 MAX_DEPTH = 4
 
 
+GUEST_PORT = re.compile(r"^(tap|veth|fwpr|fwln)\d+")      # Proxmox ports of VMs and containers
+
+
 class Net:
     """One network namespace."""
 
@@ -152,6 +155,15 @@ class Net:
                     out.append(rec)
         return out
 
+    def _members(self, name):
+        """" (port eno1, 3 guest ports)" for a bridge or bond."""
+        ports = sorted(n for n, l in self.links.items() if l.get("master") == name)
+        guests = [p for p in ports if GUEST_PORT.match(p)]
+        shown = [p for p in ports if p not in guests]
+        parts = (["port%s %s" % ("s" if len(shown) > 1 else "", ", ".join(shown))] if shown else []) \
+            + (["%d guest port%s" % (len(guests), "s" if len(guests) > 1 else "")] if guests else [])
+        return " (%s)" % ", ".join(parts) if parts else " (no ports)"
+
     def owner(self, address):
         """Interface that holds a local address."""
         want = _ip(address)
@@ -201,7 +213,11 @@ class Net:
         kind, info = self._info(link)
         proto = (res["route"] or {}).get("protocol")
         if kind == "vlan":
-            carrier, how = "vlan", "VLAN %s on %s (%s)" % (info.get("id"), link.get("link"), name)
+            parent = link.get("link")
+            on = self.links.get(parent) or {}
+            word = self._info(on)[0]
+            carrier, how = "vlan", "VLAN %s on %s (%s)" % (
+                info.get("id"), "%s %s%s" % (word, parent, self._members(parent)) if word in ("bridge", "bond") else parent, name)
         elif kind in TUNNELS:
             local, remote, _ = self._ends(name)
             ends = " (%s to %s)" % (local["value"] if local else "any", remote["value"]) if remote else ""
@@ -211,7 +227,8 @@ class Net:
                 how += " over " + res["underlay"]["text"]
         else:
             word = {None: "interface", "veth": "interface", "bridge": "bridge", "bond": "bond", "dummy": "dummy interface"}.get(kind, kind)
-            carrier, how = "direct", "%s %s" % (word, name)
+            carrier = kind if kind in ("bridge", "bond") else "direct"
+            how = "%s %s%s" % (word, name, self._members(name) if carrier != "direct" else "")
         res["link"] = carrier
         if res["route"] is None or proto in ("kernel", "ra", "direct", "device") or not res["via"] and proto in ("boot", "static"):
             res["type"], res["text"] = carrier, how

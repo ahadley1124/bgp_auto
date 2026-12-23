@@ -37,9 +37,11 @@ def classify(session, cfg, netbox_class=None):
     peer_as, local_as = val(session, "peer_as"), val(session, "local_as")
     if peer_as is None:
         return {"kind": "unknown", "reason": "the neighbor's AS number is not known", "deploy_class": None}
-    if peer_as == cfg["own_asn"] or peer_as == local_as:
-        why = "AS%s on both ends" % peer_as if peer_as == local_as else "AS%s is our own AS (own_asn)" % peer_as
-        return {"kind": "ibgp", "reason": why, "deploy_class": None}
+    if peer_as == local_as:
+        return {"kind": "ibgp", "reason": "AS%s on both ends" % peer_as, "deploy_class": None}
+    if peer_as == cfg["own_asn"]:
+        return {"kind": "unknown", "reason": "eBGP to our own AS%s from AS%s; the deploy never makes such a session"
+                                             % (peer_as, local_as or "?"), "deploy_class": None}
     # Ask the deploy itself, so this can never drift from what it does.
     view = b._session_view({"name": "x", "remote_address": val(session, "peer_address") or "192.0.2.1",
                             "remote_as": {"asn": peer_as}, "custom_fields": {"session_class": netbox_class}}, cfg, [], {})

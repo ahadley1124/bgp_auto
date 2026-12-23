@@ -263,7 +263,8 @@ class BirdConfig:
                     continue
                 words = [h.text for h in head if h.kind == "word"]
                 end = toks[after - 1].line
-                code = words and (words[0] in ("filter", "function", "define", "eval") or words[-1] == "filter"
+                # The inside of these is code or a plain list, not statements.
+                code = words and (words[0] in ("filter", "function", "define", "eval", "debug", "log", "mrtdump") or words[-1] == "filter"
                                   or "where" in words)
                 if code:
                     out.append(Stmt(head, opaque=body, end=end))

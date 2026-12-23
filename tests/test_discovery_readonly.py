@@ -4,7 +4,7 @@ import ast, os, unittest
 from discovery_replay import ROOT
 from discovery import runner
 
-ROUTER_SIDE = ["detect", "bird", "birdconf", "frr", "frrconf", "linux", "collect", "guard", "redact", "facts"]
+ROUTER_SIDE = ["detect", "bird", "birdconf", "frr", "frrconf", "linux", "collect", "hostinfo", "guard", "redact", "facts"]
 
 
 class AllowList(unittest.TestCase):
@@ -42,7 +42,7 @@ class AllowList(unittest.TestCase):
     def test_every_entry_only_shows(self):
         for entry in runner.ALLOWED:
             text = " ".join(entry)
-            self.assertRegex(text, r"\bshow\b|^ip -j (route|addr|-d)|^bird --(version|help)$", text)
+            self.assertRegex(text, r"\bshow\b|^ip -j (route|addr|-d)|^bird --(version|help)$|^pveversion$", text)
             if entry[0] == "birdc":
                 self.assertEqual(entry[1], "-r")
             for word in ("set", "add", "del", "delete", "flush", "replace", "change", "configure", "clear", "write", "dump",
