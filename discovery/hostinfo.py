@@ -69,7 +69,8 @@ def _read_interfaces(host, path, depth, res):
             else:
                 cur["not_shown"] += 1
         else:
-            res["unparsed"].append({"file": path, "line": no, "in": "interfaces", "text": w[0][:40] + " ..."})
+            res["unparsed"].append({"file": path, "line": no, "in": "interfaces",
+                                    "text": "a line that belongs to no interface (not shown, it could hold a key)"})
 
 
 def host_info(host):

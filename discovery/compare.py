@@ -5,6 +5,7 @@ import ipaddress
 
 from discovery import PLAN_SCHEMA, PLAN_VERSION
 from discovery.classify import bgp_auto, classify, policy
+from discovery.redact import MASK
 from discovery.facts import is_unknown, val
 
 CATEGORIES = ("matching", "different", "only_on_router", "only_in_netbox")
@@ -177,7 +178,7 @@ def session_name(s):
     desc = (val(s, "description") or "").strip()
     if s["name"] and not norm(s["name"]) and not val(s, "peer_interface"):
         return s["name"][:100]
-    return desc[:100] or "AS%s %s" % (val(s, "peer_as"), val(s, "peer_address"))
+    return (desc[:100] if MASK not in desc else "") or "AS%s %s" % (val(s, "peer_as"), val(s, "peer_address"))
 
 
 def make_plan(router, cmp_, raw, cfg_over=None, now=None):
@@ -206,7 +207,7 @@ def make_plan(router, cmp_, raw, cfg_over=None, now=None):
             skip(row, "It is not known whether the session is enabled.")
         else:
             want = dict(_wanted(s), name=session_name(s))
-            if val(s, "description"):
+            if val(s, "description") and MASK not in val(s, "description"):
                 want["description"] = val(s, "description")[:200]
             entries.append({"id": "create %s %s" % (s["instance"], addr), "approved": False, "action": "create",
                             "session": s["name"], "summary": "Add %s (AS%s, %s) to NetBox" % (

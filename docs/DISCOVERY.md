@@ -3,7 +3,7 @@
 Point it at a router and it works out what runs there (BIRD 2, BIRD 3 or FRR), which BGP sessions exist, how
 each one is carried, and how that differs from NetBox. Then you choose what goes into NetBox.
 
-Discovery only reads. It never changes a router, and it never prints a password or key.
+Discovery only reads. It never changes a router, and it takes passwords and keys out of what it shows (see below for the limits).
 
 **This repository is public. Never commit a report, plan, capture or NetBox export**: they hold no passwords, but they
 describe the real network. They are written outside the repository by default, and `.gitignore` covers the usual names.
@@ -13,7 +13,8 @@ describe the real network. They are written outside the repository by default, a
 No NetBox, no Ansible. As root on the node (it needs `curl` and `python3`):
 
 ```sh
-mkdir -p /tmp/discovery && curl -fsSL https://github.com/ahadley1124/bgp_auto/archive/refs/heads/main.tar.gz | tar xz -C /tmp/discovery --strip-components=1 && cd /tmp/discovery && python3 -m discovery look
+REV=main   # better: the full commit hash you reviewed
+d=$(mktemp -d) && curl -fsSL https://github.com/ahadley1124/bgp_auto/archive/$REV.tar.gz | tar xz -C "$d" --strip-components=1 && (cd "$d" && python3 -B -m discovery look); rm -rf "$d"
 ```
 
 It shows the report and writes it to `~/router-report-<name>.txt`. Send that file back privately. It has the same data
@@ -23,8 +24,13 @@ in JSON at the end, so it can be compared with NetBox later on another machine:
 python3 -m discovery compare --router router-report-NODE.txt --policy group_vars/all.yml --plan ~/plan.json
 ```
 
-(Until this branch is merged, use `refs/heads/claude/router-discovery` instead of `refs/heads/main`. Add `--device NAME`
-to `look` when the NetBox name is not the hostname.) Remove `/tmp/discovery` afterwards; nothing else was left behind.
+Add `--device NAME` to `look` when the NetBox name is not the hostname. The report is the only file left behind (only its
+owner can read it). It is not written through a symbolic link.
+
+**Read the report before you send it.** Passwords and keys in the config are taken out, also where they are repeated
+elsewhere, encoded or not. In descriptions and in config it does not understand, it takes out what follows a word like
+`password`, `token` or `key`, and what looks like a key. That is a guess: a secret in a description with nothing to mark
+it as one stays in.
 
 ## With Ansible
 
@@ -189,7 +195,11 @@ understood, 64 wrong command line.
 or open a file, always for reading. `birdc` always runs with `-r`, so BIRD itself refuses anything but `show`. Commands
 that print keys (`wg show all dump`, `ip xfrm state`) are not on the list. `tests/test_discovery_readonly.py` checks this.
 
-It never asks for a full routing table. On BIRD it does one lookup per static prefix and session, at most 300.
+Programs run without a home directory, because `vtysh -c` otherwise adds each command to `~/.history_frr`. A program that
+does not answer within 60 seconds three times is not asked again.
+
+It never prints a full routing table. `ip route show default` does make the kernel walk its table: measured on FRR 10.6.1
+with 250,000 routes, that took 0.13 seconds, the whole run 1.3 seconds, and the BGP session stayed up. On BIRD it does one lookup per static prefix and session, at most 300.
 
 ## Tests
 
@@ -199,6 +209,6 @@ It never asks for a full routing table. On BIRD it does one lookup per static pr
   facts, no secrets in any output, session start times and config files unchanged, adoption, the deploy check. It needs
   a kernel with GRE, VLAN, dummy and IPv6. `tests/discovery_lab_uml.py` runs it on a machine without those.
 
-Not tested: a real NetBox (the fake one follows netbox-routing 0.5.1's API), a real WireGuard interface, BIRD or FRR
-with full tables, and versions other than those above, and a real Proxmox installation
+Not tested: a real NetBox (the fake one follows netbox-routing 0.5.1's API), a real WireGuard interface, BIRD with a
+full table, FRR with more than 250,000 routes, and versions other than those above, and a real Proxmox installation
 (its FRR package was tested with a copy of the file layout, without `pveversion`).

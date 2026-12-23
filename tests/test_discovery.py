@@ -1,5 +1,6 @@
 """Router discovery, offline: detection, parsing, classification, comparison, adoption, guard."""
-import copy, datetime, json, os, sys, tempfile, unittest
+import base64, copy, datetime, io, json, os, sys, tempfile, unittest
+from unittest import mock
 
 from discovery_replay import POLICY, SECRETS, Replay, fake_host, recording
 from discovery import adopt, birdconf, cli
@@ -13,6 +14,7 @@ from discovery.guard import guard
 from discovery.linux import Net
 from discovery.redact import MASK, Secrets
 from discovery.report import report
+from discovery.runner import Host
 import discovery_lab as lab
 
 KINDS = ("bird2", "bird3", "frr", "pve")
@@ -300,6 +302,107 @@ class Look(unittest.TestCase):
         with open(os.path.join(lab.ROOT, "roles", "router_discovery", "defaults", "main.yml")) as f:
             line = next(l for l in f if l.startswith("discovery_out_dir:"))
         self.assertNotIn("playbook_dir", line)
+
+
+class TypedSecrets(unittest.TestCase):
+    """Secrets where no parser expects one: descriptions, unknown lines, encoded copies."""
+
+    def test_typed_text(self):
+        from discovery.redact import typed_text
+        for text in ("Feeder password fixture-x1", "psk: fixture-x1", "wg_psk=fixture-x1", "token=fixture-x1 call noc", 'pw "fixture-x1"',
+                     "API key fixture-x1", "VPN key fixture-x1", "key: fixture-x1", "the secret is fixture-x1", "MD5 fixture-x1",
+                     "snmp community fixture-x1", "https://bob:fixture-x1@example.net/", "passphrase = fixture x1",
+                     "{\"password\": \"fixture-x1\"}", "PrivateKey = fixture-x1", "md5-key fixture-x1", "ghp_fixture-x1fixture"):
+            got = typed_text(text)
+            self.assertNotIn("x1", got, text)
+            self.assertIn(MASK, got, text)
+        for opaque in ("aB3dE5fG7hI9jK1lM3nO5pQ7rS9tU1vW3xY5zA7bC9A=", "0123456789abcdef0123456789abcdef", "aB3dE5fG7hI9jK1lM3nO5p",
+                       "12345678-1234-1234-1234-123456789abc", "$1$fixture$fixture"):
+            self.assertEqual(typed_text("x %s y" % opaque), "x %s y" % MASK)
+        for fine in ("Example transit v4", "IX-RS1 AS64499 2001:db8:1111:2222:3333:4444:5555:6666", "Passive peer, port key-west-2",
+                     "RM-Transit-Vultr-64515-IN", "customer 1234567890", "keys to the rack are with Bob", "compass net", "/etc/frr/frr.conf:12"):
+            self.assertEqual(typed_text(fine), fine)
+
+    def test_the_whole_way_through(self):
+        log = recording("pve")
+        conf = next(v for k, v in log["run"].items() if k.endswith("show running-config"))
+        self.assertIn("router bgp 64500", conf[1])
+        conf[1] += ("route-map RX permit 10\n description portal token fixture-plant1\nexit\ninterface e9\n description psk=fixture-plant2\n"
+                    "exit\nwobble pass fixture-plant3\nrouter bgp 64500\n neighbor 192.0.2.77 remote-as 64511\n"
+                    " neighbor 192.0.2.77 description pw fixture-plant4\n neighbor 192.0.2.78 remote-as 64511\n"
+                    " neighbor 192.0.2.78 description %s\nexit\n" % base64.b64encode(b"fixture-transit-pass").decode())
+        doc = collect(Replay(log), same_netns=True)
+        text = json.dumps(doc) + report(doc)
+        self.assertNotIn("fixture-plant", text)
+        self.assertNotIn(base64.b64encode(b"fixture-transit-pass").decode(), text)
+        self.assertEqual(val(session(doc, "192.0.2.77"), "description"), "pw " + MASK)
+
+    def test_policy_names_survive(self):
+        s = Secrets()
+        s.add("fixture-known")
+        doc = {"policies": [{"name": "PASS", "text": ["route-map PASS permit 10", "description key fixture-1x"]}]}
+        self.assertEqual(s.scrub(doc)["policies"][0]["text"], ["route-map PASS permit 10", "description key " + MASK])
+
+    def test_abbreviated_password_when_the_running_config_is_not_there(self):
+        """FRR accepts shortened words in its file; the parser does not know them."""
+        log = recording("pve")
+        log["run"][next(k for k in log["run"] if k.endswith("show running-config"))] = [1, "", "no answer"]
+        path = next(k for k in log["read"] if k.endswith("frr.conf"))
+        log["read"][path] += "\nrouter bgp 64500\n nei 192.0.2.1 passw fixture-plant5\n tcp-md5-auth fixture-plant6\n"
+        self.assertNotIn("fixture-plant", json.dumps(collect(Replay(log), same_netns=True)))
+
+
+class RunAsRoot(unittest.TestCase):
+    def test_programs_get_no_home_and_no_vtysh_log(self):
+        """vtysh -c appends to ~/.history_frr and to $VTYSH_LOG."""
+        with mock.patch.dict(os.environ, {"HOME": "/root", "VTYSH_LOG": "/tmp/x", "VTYSH_HISTFILE": "/tmp/y", "PATH": ":/opt/x:.:"}):
+            env = Host._env()
+        self.assertFalse(os.path.exists(env["HOME"]))
+        self.assertEqual([k for k in env if k.startswith("VTYSH_")], ["VTYSH_PAGER"])
+        self.assertTrue(all(p.startswith("/") for p in env["PATH"].split(":")))
+        self.assertTrue(env["PATH"].startswith("/opt/x:"))
+
+    def test_a_hung_daemon_is_not_asked_for_ever(self):
+        with tempfile.TemporaryDirectory() as d:
+            with open(d + "/vtysh", "w") as f:
+                f.write("#!/bin/sh\necho x >> %s/asked\nexec sleep 30\n" % d)
+            os.chmod(d + "/vtysh", 0o755)
+            h = Host(tools={"vtysh": d + "/vtysh"}, timeout=0.5)
+            self.assertEqual([h.run(["vtysh", "-c", "show version"])[0] for _ in range(6)], [124] * 6)
+            with open(d + "/asked") as f:
+                self.assertEqual(len(f.readlines()), 3)
+
+    def test_the_report_is_not_written_through_a_link(self):
+        with tempfile.TemporaryDirectory() as d:
+            victim = d + "/victim"
+            with open(victim, "w") as f:
+                f.write("keep")
+            os.symlink(victim, d + "/soft")
+            os.link(victim, d + "/hard")
+            os.mkfifo(d + "/fifo")
+            for name in ("soft", "hard", "fifo"):
+                with self.assertRaises(SystemExit, msg=name):
+                    cli._save(d + "/" + name, "report")
+            with open(victim) as f:
+                self.assertEqual(f.read(), "keep")
+
+    def test_an_old_readable_report_becomes_private(self):
+        with tempfile.TemporaryDirectory() as d:
+            with open(d + "/r", "w") as f:
+                f.write("x" * 100)
+            os.chmod(d + "/r", 0o644)
+            cli._save(d + "/r", "odd \udc80 text")
+            self.assertEqual(os.stat(d + "/r").st_mode & 0o777, 0o600)
+            with open(d + "/r") as f:
+                self.assertEqual(f.read(), "odd \\udc80 text")
+
+    def test_printing_works_in_any_locale_and_cannot_steer_the_terminal(self):
+        raw = io.BytesIO()
+        out = io.TextIOWrapper(raw, encoding="ascii")
+        with mock.patch("sys.stdout", out):
+            cli._print("Z\u00fcrich \x1b]0;x\x07\n")
+            sys.stdout.flush()
+        self.assertEqual(raw.getvalue(), b"Z?rich ?]0;x?\n")
 
 
 class BirdParser(unittest.TestCase):

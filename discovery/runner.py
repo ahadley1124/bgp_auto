@@ -89,6 +89,8 @@ ALLOWED = (
         ["wg", "show", "all", "listen-port"],
     ]
 )
+MAX_SILENT = 3
+NO_HOME = "/nonexistent"
 _IN_NETNS = ("ip", "wg")   # tools that may be run inside another process's network namespace
 
 
@@ -116,6 +118,7 @@ class Host:
         self.tools = tools or {}
         self.timeout = timeout
         self.commands = []        # what was run, for the output
+        self.silent = {}          # program -> how often it did not answer in time
         self.euid = os.geteuid()
 
     # ---- commands
@@ -132,8 +135,9 @@ class Host:
         shown = " ".join(argv)
         if shown not in self.commands:
             self.commands.append(shown)
-        env = dict(os.environ, LC_ALL="C", VTYSH_PAGER="cat")
-        env["PATH"] = env.get("PATH", "") + ":/usr/sbin:/sbin:/usr/local/sbin:/usr/bin:/bin"
+        if self.silent.get(argv[0], 0) >= MAX_SILENT:      # a hung daemon must not cost a minute per question
+            return 124, "", "%s: not asked, it did not answer %d times" % (argv[0], MAX_SILENT)
+        env = self._env()
         try:
             p = subprocess.run(real, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                stderr=subprocess.PIPE, timeout=self.timeout, env=env)
@@ -142,8 +146,20 @@ class Host:
         except PermissionError:
             return 126, "", "%s: Permission denied" % argv[0]
         except subprocess.TimeoutExpired:
+            self.silent[argv[0]] = self.silent.get(argv[0], 0) + 1
             return 124, "", "%s: no answer in %ss" % (argv[0], self.timeout)
         return (p.returncode, p.stdout.decode("utf-8", "replace"), p.stderr.decode("utf-8", "replace"))
+
+    @staticmethod
+    def _env():
+        """vtysh adds every command, also with -c, to ~/.history_frr, and to a log file when VTYSH_LOG is
+        set. With a home directory that does not exist it writes nothing."""
+        env = {k: v for k, v in os.environ.items() if not k.startswith("VTYSH_")}
+        env.update(LC_ALL="C", VTYSH_PAGER="cat", HOME=NO_HOME)
+        # No empty entry: that would mean the current directory.
+        path = [p for p in env.get("PATH", "").split(":") if p.startswith("/")]
+        env["PATH"] = ":".join(path + ["/usr/sbin", "/sbin", "/usr/local/sbin", "/usr/bin", "/bin"])
+        return env
 
     # ---- files
     def _real(self, path):

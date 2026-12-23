@@ -18,6 +18,7 @@ import argparse
 import json
 import os
 import re
+import stat
 import sys
 
 from discovery import SCHEMA, SCHEMA_VERSION
@@ -55,9 +56,26 @@ def _save(path, data, mode=0o600):
     if in_git(path):
         sys.stderr.write(in_git(path) + "\n")
     text = data if isinstance(data, str) else json.dumps(data, indent=2, sort_keys=False) + "\n"
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
+    # This runs as root: never write through a link somebody else put there, and never leave the
+    # content readable because an older file was.
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, mode)
+    except OSError as e:
+        raise SystemExit("%s: %s" % (path, "is a symbolic link; not written" if os.path.islink(path) else e.strerror))
+    with os.fdopen(fd, "w", encoding="utf-8", errors="backslashreplace") as f:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_uid != os.geteuid():
+            raise SystemExit("%s: not a plain file of this user; not written" % path)
+        os.fchmod(fd, mode)
+        os.ftruncate(fd, 0)
         f.write(text)
+
+
+def _print(text):
+    """For a person: works in any locale, and text from the router cannot steer the terminal."""
+    text = "".join(c if c == "\n" or c.isprintable() else "?" for c in text)
+    enc = sys.stdout.encoding or "ascii"
+    sys.stdout.write(text.encode(enc, "replace").decode(enc))
 
 
 def _policy(path):
@@ -159,8 +177,9 @@ def cmd_look(a):
     text = report(doc, classes={(s["instance"], s["name"]): classify(s, cfg) for s in doc["sessions"]})
     out = a.out or os.path.join(os.path.expanduser("~"), "router-report-%s.txt" % re.sub(r"[^A-Za-z0-9._-]", "_", doc["device"]))
     _save(out, text + "\n" + MARKER + json.dumps(doc, indent=1) + "\n")
-    sys.stdout.write(text + "\nWritten to %s. It holds addresses, AS numbers, descriptions and config text, but no "
-                            "passwords or keys. Send it privately and do not commit it. Nothing on this machine was changed.\n" % os.path.abspath(out))
+    _print(text + "\nWritten to %s. It holds addresses, AS numbers, descriptions and config text. Passwords and keys were "
+                  "taken out, but a secret typed into a description can be missed: read it before you send it, send it "
+                  "privately and do not commit it. Nothing else on this machine was changed.\n" % os.path.abspath(out))
     return OK if doc["detection"]["status"] == "ok" else NO_DAEMON
 
 
