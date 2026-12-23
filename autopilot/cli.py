@@ -226,8 +226,9 @@ def check(cfg):
         def router():
             raw = sessions.fetch(nb[0])
             view = sessions.View(sessions.normalise(raw), model.load_policy(cfg.sessions["policy_file"]), cfg.site["node"])
-            if view.node["routing_daemon"] != "frr":
-                raise Stop("%s runs %s; the session job supports FRR routers only" % (cfg.site["node"], view.node["routing_daemon"]))
+            daemon = cfg.sessions["ansible_vars"].get("routing_daemon") or view.node["routing_daemon"]
+            if daemon != "frr":
+                raise Stop("%s runs %s; the session job supports FRR routers only" % (cfg.site["node"], daemon))
             return ": %s has %d active sessions" % (cfg.site["node"], len(view.sessions))
         test("sessions in NetBox", router)
     if nb[0] and cfg.site["cluster"]:

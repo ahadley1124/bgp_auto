@@ -1,0 +1,93 @@
+---
+# Installs the autopilot. The timer is installed but stays off, and the settings start in observe mode.
+- name: Packages
+  ansible.builtin.apt:
+    name: "{{ autopilot_packages }}"
+    state: present
+    update_cache: true
+  when: autopilot_install_packages | bool
+
+- name: User
+  ansible.builtin.user:
+    name: "{{ autopilot_user }}"
+    system: true
+    home: "{{ autopilot_data_dir }}"
+    create_home: false
+    shell: /usr/sbin/nologin
+  when: autopilot_user != 'root'
+
+- name: Directories
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: "{{ item.owner | default('root') }}"
+    mode: "{{ item.mode }}"
+  loop:
+    - {path: "{{ autopilot_dir }}", mode: "0755"}
+    - {path: "{{ autopilot_config_dir }}", mode: "0755"}
+    - {path: "{{ autopilot_config_dir }}/credentials", mode: "0700"}
+    - {path: "{{ autopilot_data_dir }}", mode: "0700", owner: "{{ autopilot_user }}"}
+
+- name: Local work directory
+  ansible.builtin.file:
+    path: "{{ autopilot_tar | dirname }}"
+    state: directory
+    mode: "0700"
+  delegate_to: localhost
+  connection: local
+  become: false
+  changed_when: false
+  vars:
+    ansible_connection: local
+
+- name: Pack the code
+  ansible.builtin.command:
+    argv: [tar, -C, "{{ autopilot_source }}", --exclude=__pycache__, --owner=0, --group=0, -czf, "{{ autopilot_tar }}",
+           ansible.cfg, autopilot, filter_plugins, group_vars, netbox, playbooks, roles, scripts]
+  delegate_to: localhost
+  connection: local
+  become: false
+  run_once: true
+  changed_when: false
+  vars:
+    ansible_connection: local
+
+- name: Code (root owns it, so the job cannot change itself)
+  ansible.builtin.unarchive:
+    src: "{{ autopilot_tar }}"
+    dest: "{{ autopilot_dir }}/"
+    owner: root
+    group: root
+
+- name: Settings, only when there are none yet
+  ansible.builtin.copy:
+    src: "{{ autopilot_source }}/autopilot/sites/{{ autopilot_site }}.toml"
+    dest: "{{ autopilot_config_dir }}/{{ autopilot_site }}.toml"
+    owner: root
+    mode: "0644"
+    force: false
+
+- name: Command
+  ansible.builtin.template:
+    src: autopilot.j2
+    dest: "{{ autopilot_bin | default('/usr/local/sbin/autopilot') }}"
+    mode: "0755"
+
+- name: Units
+  ansible.builtin.template:
+    src: "{{ item }}.j2"
+    dest: "{{ autopilot_systemd_dir }}/{{ item }}"
+    mode: "0644"
+  loop: ["bgp-autopilot@.service", "bgp-autopilot@.timer"]
+  register: autopilot_units
+
+- name: Reload systemd
+  ansible.builtin.command: systemctl daemon-reload
+  changed_when: true
+  when: autopilot_units is changed and autopilot_manage_systemd | bool
+
+- name: What comes next
+  ansible.builtin.debug:
+    msg: >-
+      Installed, and nothing runs yet. Fill in {{ autopilot_config_dir }}/{{ autopilot_site }}.toml, put the tokens in
+      {{ autopilot_config_dir }}/credentials and go on with docs/AUTOPILOT.md.

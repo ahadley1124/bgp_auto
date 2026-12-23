@@ -1,0 +1,16 @@
+#!/bin/sh
+# {{ ansible_managed }}
+# Run the autopilot by hand, with the same user, tokens and limits as the timer.
+[ "$(id -u)" = 0 ] || { echo "run this as root" >&2; exit 1; }
+{% if autopilot_user == 'root' %}
+cd {{ autopilot_dir }} && exec /usr/bin/python3 -B -m autopilot "$@"
+{% else %}
+set -- /usr/bin/python3 -B -m autopilot "$@"
+creds=""
+for f in {{ autopilot_config_dir }}/credentials/*; do
+    [ -f "$f" ] && creds="$creds --property=LoadCredential=${f##*/}:$f"
+done
+# shellcheck disable=SC2086
+exec systemd-run --quiet --collect --wait --pipe --service-type=exec --uid={{ autopilot_user }} --working-directory={{ autopilot_dir }} \
+    --property=UMask=0077 --setenv=HOME={{ autopilot_data_dir }} --setenv=BGP_AUTOPILOT_SITE="${BGP_AUTOPILOT_SITE:-{{ autopilot_site }}}" $creds "$@"
+{% endif %}

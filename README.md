@@ -96,4 +96,5 @@ See [Architecture](docs/ARCHITECTURE.md) for detailed flow diagrams and examples
 New roles (`netbox_model`, `cloudflare_mesh`, `tunnels`, `bgp_router`, `exporters`, `prometheus`) drive
 BIRD 3 from NetBox with a staged, validated, self-reverting rollout. See [docs/DUAL_TRANSIT.md](docs/DUAL_TRANSIT.md).
 A router can run FRR instead of BIRD (`routing_daemon: frr`): see [docs/FRR.md](docs/FRR.md).
+Back up and clean up NetBox, and let a timer create new sessions and VMs: see [docs/AUTOPILOT.md](docs/AUTOPILOT.md).
 The older `bird`, `gre` and `wireguard` roles still run for hosts that are not part of it.

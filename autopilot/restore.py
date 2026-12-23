@@ -16,7 +16,10 @@ NATURAL = {"ipam/prefixes": ("prefix", "vrf"), "ipam/aggregates": ("prefix",), "
            "ipam/asns": ("asn",), "ipam/vlans": ("vid", "site", "group"), "dcim/interfaces": ("device", "name"),
            "virtualization/interfaces": ("virtual_machine", "name"), "virtualization/virtual-machines": ("cluster", "name"),
            "dcim/devices": ("site", "name"), "circuits/circuits": ("provider", "cid"), "dcim/device-types": ("slug", "manufacturer"),
-           "plugins/routing/bgp/router": ("assigned_object", "asn"), "plugins/routing/bgp/scope": ("router", "vrf"),
+           "dcim/cables": ("a_terminations", "b_terminations"), "vpn/tunnel-terminations": ("tunnel", "termination"),
+           "circuits/circuit-terminations": ("circuit", "term_side"), "extras/journal-entries": ("assigned_object", "comments"),
+           "dcim/mac-addresses": ("mac_address", "assigned_object"), "ipam/services": ("parent", "name"),
+           "plugins/routing/objects/prefix-list-entry": ("prefix_list", "sequence"), "plugins/routing/bgp/router": ("assigned_object", "asn"), "plugins/routing/bgp/scope": ("router", "vrf"),
            "plugins/routing/bgp/peer": ("scope", "peer", "name")}
 SKIP_TYPES = ("users/", "core/", "dcim/cable-terminations", "extras/scripts", "extras/image-attachments")
 
@@ -78,12 +81,16 @@ class Restore(object):
         out = []
         for f in fields:
             v = row.get(f)
-            k = key_of_url(v.get("url")) if isinstance(v, dict) else None
-            if k:
-                k = self.map.get(k, None if mapped else k)
-                if k is None:
-                    return None
-            out.append(k or value(v))
+            many = v if isinstance(v, list) else [v]
+            keys = []
+            for x in many:
+                k = self.g._target(x)
+                if k and mapped:
+                    k = self.map.get(k)
+                    if k is None:
+                        return None
+                keys.append(k or value(x))
+            out.append(tuple(sorted(map(str, keys))) if isinstance(v, list) else keys[0])
         return tuple(out) if out and any(x is not None for x in out) else None
 
     def existing(self, key):

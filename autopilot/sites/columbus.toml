@@ -1,4 +1,5 @@
-# Settings of the autopilot for the Columbus site. Copy to /etc/bgp-autopilot/columbus.toml and fill in every CHANGE-ME.
+# Settings of the autopilot for the Columbus site. Lives in /etc/bgp-autopilot/columbus.toml. docs/AUTOPILOT.md says when each
+# part is needed; the CHANGE-MEs under [vms] and [proxmox] only count once site.cluster is set.
 # No secrets in here: tokens are files in /etc/bgp-autopilot/credentials. Another site gets its own copy under its own name.
 
 [netbox]
@@ -7,10 +8,10 @@ url = "https://CHANGE-ME"
 token = "netbox-timer"                             # name of the credential file, never the token
 
 [site]
-keep = ["CHANGE-ME"]                               # NetBox site slug(s) that the cleanup keeps
+keep = []                                          # NetBox site slug(s) that the cleanup keeps. Empty: the plan lists the sites
 live_sites = []                                    # other sites whose routers still get their config from this NetBox
-node = "CHANGE-ME"                                 # NetBox device name of the router
-cluster = "CHANGE-ME"                              # NetBox cluster the new VMs are in; "" switches the VM job off
+node = ""                                          # NetBox device name of the router; "" switches the session job off
+cluster = ""                                       # NetBox cluster the new VMs are in; "" switches the VM job off
 
 [sessions]
 mode = "observe"                                   # "write" lets the timer add ready sessions

@@ -1,0 +1,40 @@
+# {{ ansible_managed }}
+# One run for the site %i. Start it by hand with: systemctl start bgp-autopilot@%i
+[Unit]
+Description=bgp_auto autopilot, one run for %i
+Documentation=file:{{ autopilot_dir }}/autopilot
+Wants=network-online.target
+After=network-online.target
+ConditionPathExists={{ autopilot_config_dir }}/%i.toml
+
+[Service]
+Type=oneshot
+User={{ autopilot_user }}
+WorkingDirectory={{ autopilot_dir }}
+Environment=HOME={{ autopilot_data_dir }} PYTHONDONTWRITEBYTECODE=1
+# Each token is a file that only root can read; systemd hands a private copy to this service.
+LoadCredential=netbox-timer:{{ autopilot_config_dir }}/credentials/netbox-timer
+LoadCredential=-proxmox:{{ autopilot_config_dir }}/credentials/proxmox
+LoadCredential=-ssh-key:{{ autopilot_config_dir }}/credentials/ssh-key
+LoadCredential=-webhook:{{ autopilot_config_dir }}/credentials/webhook
+ExecStart=/usr/bin/python3 -B -m autopilot --site %i tick
+# 75: another run is still going
+SuccessExitStatus=75
+# Longer than a deploy plus a VM build. A deploy that is cut off is undone by the router itself.
+TimeoutStartSec=2h
+UMask=0077
+{% if autopilot_user != 'root' %}
+NoNewPrivileges=true
+CapabilityBoundingSet=
+ProtectSystem=strict
+ReadWritePaths={{ autopilot_data_dir }}
+ProtectHome=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LockPersonality=true
+{% endif %}
+PrivateTmp=true

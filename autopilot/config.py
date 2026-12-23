@@ -43,7 +43,8 @@ class Config(object):
             setattr(self, section, dict(defaults, **given))
         if unknown:
             raise Stop("%s: unknown settings: %s" % (path, ", ".join(sorted(unknown))))
-        for section in DEFAULTS:
+        used = ["netbox", "site", "sessions", "limits", "alerts"] + (["vms", "proxmox"] if self.site["cluster"] else [])
+        for section in used:
             for k, v in getattr(self, section).items():
                 if "CHANGE-ME" in repr(v):
                     raise Stop("%s: fill in %s.%s first" % (path, section, k))
@@ -56,7 +57,7 @@ class Config(object):
             raise Stop("data_dir %s is inside the repository, which is public. Choose a place outside it" % self.data_dir)
         try:
             check_url(self.netbox["url"])
-            if self.proxmox["url"]:
+            if self.proxmox["url"] and self.site["cluster"]:
                 check_url(self.proxmox["url"])
         except ValueError as e:
             raise Stop("%s: %s" % (path, e))

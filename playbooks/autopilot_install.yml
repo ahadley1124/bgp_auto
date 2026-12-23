@@ -1,0 +1,10 @@
+---
+# Installs the autopilot on one machine (Debian 13). Nothing is switched on: see docs/AUTOPILOT.md.
+#   its own VM:         ansible-playbook -i autopilot.example.net, playbooks/autopilot_install.yml -u root
+#   the router itself:  ansible-playbook -i localhost, -c local playbooks/autopilot_install.yml -e autopilot_user=root
+- name: Install the autopilot
+  hosts: all
+  become: true
+  gather_facts: false
+  roles:
+    - autopilot

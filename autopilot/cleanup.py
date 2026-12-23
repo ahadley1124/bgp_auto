@@ -63,7 +63,7 @@ class Classifier(object):
         by_slug = {s: k for k, s in self.slug.items()}
         unknown = [s for s in list(keep) + list(live) if s not in by_slug]
         if unknown or not keep:
-            raise Stop("no site %s in NetBox. Sites there: %s" % (", ".join(unknown) or "given",
+            raise Stop("%s. Sites in NetBox: %s" % ("no site called %s" % ", ".join(unknown) if unknown else "say which site to keep (site.keep or --keep)",
                        ", ".join("%s (%s)" % (s, self.g.name(k)) for s, k in sorted(by_slug.items()))))
         self.keep = {by_slug[s] for s in keep}
         self.live = {by_slug[s] for s in live}

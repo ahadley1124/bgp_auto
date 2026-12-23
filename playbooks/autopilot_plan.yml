@@ -15,7 +15,7 @@
           - ansible_check_mode
           - bgp_limit in bgp_model_data.nodes
           - bgp_model_data.nodes[bgp_limit].is_router
-          - bgp_model_data.nodes[bgp_limit].routing_daemon == 'frr'
+          - (routing_daemon | default(bgp_model_data.nodes[bgp_limit].routing_daemon, true)) == 'frr'
         fail_msg: "{{ bgp_limit }} must be an active router in NetBox with routing_daemon frr, and this playbook must run with --check"
 
     - name: Add the router
@@ -55,6 +55,9 @@
         mode: "0600"
         content: "{{ autopilot_plan | to_json }}"
       delegate_to: localhost
+      connection: local
+      vars:
+        ansible_connection: local
       become: false
       check_mode: false
       diff: false

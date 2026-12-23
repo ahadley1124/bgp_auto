@@ -79,8 +79,14 @@ class Deployer(object):
 
 def reason(out):
     """The part of an Ansible run that says what went wrong."""
-    m = re.findall(r"(?:fatal|failed|ERROR!?)[^\n]*", out)
-    text = m[-1] if m else out.strip().splitlines()[-1] if out.strip() else "no output"
-    hit = re.search(r'"msg": (\[.*?\]|".*?[^\\]")[,}]', text)
-    return (hit.group(1) if hit else text)[:1500]
-
+    body, found = out.split("PLAY RECAP")[0], []
+    for m in re.finditer(r"^(?:fatal|failed|ERROR!?|\[ERROR\])[^\n]*?(?:=> |$)", body, re.M):
+        text = body[m.start():].splitlines()[0]
+        if m.group(0).endswith("=> "):
+            try:
+                msg = json.JSONDecoder().raw_decode(body[m.end():])[0].get("msg")
+                text = " ".join(map(str, msg)) if isinstance(msg, list) else str(msg or text)
+            except ValueError:
+                pass
+        found.append(text)
+    return (found[-1] if found else (out.strip().splitlines() or ["no output"])[-1])[:1500]

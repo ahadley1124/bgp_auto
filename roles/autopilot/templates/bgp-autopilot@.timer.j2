@@ -1,0 +1,12 @@
+# {{ ansible_managed }}
+[Unit]
+Description=bgp_auto autopilot for %i, every 10 minutes
+
+[Timer]
+OnBootSec=5min
+# Counted from the end of the last run, so a long run never overlaps with the next one.
+OnUnitInactiveSec=10min
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target

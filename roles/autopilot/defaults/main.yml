@@ -1,0 +1,14 @@
+---
+autopilot_site: columbus
+autopilot_dir: /opt/bgp-autopilot                 # a copy of this repository, owned by root
+autopilot_config_dir: /etc/bgp-autopilot
+autopilot_data_dir: /var/lib/bgp-autopilot
+# On its own VM the job runs as an unprivileged user and logs in to the router with an SSH key.
+# On the router itself it has to be root: set autopilot_user=root.
+autopilot_user: bgp-autopilot
+autopilot_install_packages: true
+autopilot_packages: [ansible-core, python3, python3-yaml, python3-jinja2, bgpq4, openssh-client, ca-certificates, rsync]
+autopilot_systemd_dir: /etc/systemd/system
+autopilot_manage_systemd: true
+autopilot_source: "{{ playbook_dir }}/.."
+autopilot_tar: "{{ playbook_dir }}/../.cache/autopilot.tar.gz"

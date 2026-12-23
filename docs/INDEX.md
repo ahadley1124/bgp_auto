@@ -16,6 +16,9 @@ Read → [Architecture Guide](ARCHITECTURE.md) — Data flows, configuration dis
 ### 🔧 **Understanding the roles?**
 Read → [Role Documentation](ROLE_DOCUMENTATION.md) — Detailed breakdown of BIRD, WireGuard, and GRE roles.
 
+### **Backup, cleanup, new sessions and VMs by themselves?**
+Read → [Autopilot](AUTOPILOT.md) — NetBox backup, cleanup and restore, and the 10-minute job.
+
 ### 🐛 **Something broke?**
 Jump to → [Troubleshooting](#troubleshooting) section or [Workflow Guide Troubleshooting](WORKFLOW_GUIDE.md#troubleshooting-guide).
 
